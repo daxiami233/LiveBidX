@@ -12,11 +12,17 @@ export const describeDb = isTestDatabase ? describe : describe.skip;
 export const { prisma } = await import("../../backend/src/config/prisma.js");
 export const { app, server, runExpiredAuctionSweep, startExpiredAuctionScheduler, shutdown } = await import("../../backend/src/server.js");
 export const { getRealtimeServer, initializeRealtime, resetRateLimits } = await import("../../backend/src/realtime/auctionGateway.js");
+export const { resetEmailVerificationRateLimits } = await import("../../backend/src/modules/auth/emailVerification.service.js");
+export const { resetLoginRateLimits } = await import("../../backend/src/modules/auth/auth.routes.js");
 
 export async function resetDb() {
   if (!isTestDatabase) return;
+  resetEmailVerificationRateLimits();
+  resetLoginRateLimits();
   await prisma.$executeRawUnsafe(`
     TRUNCATE TABLE
+      "EmailVerificationCode",
+      "Follow",
       "LiveComment",
       "LiveProduct",
       "Order",
@@ -100,6 +106,9 @@ export async function createAuction(hostId: string, productId: string, liveSessi
       minIncrement: 20,
       capPrice: 200,
       autoExtendSec: 15,
+      autoExtendCount: 0,
+      maxAutoExtendCount: 10,
+      maxDurationSec: 300,
       deposit: 0,
       startTime: now,
       endTime: new Date(now.getTime() + 120_000),

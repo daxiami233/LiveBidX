@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Truck } from "lucide-react";
 import { Pagination } from "../ui/Pagination";
 import { Tag } from "../ui/Tag";
-import type { LiveSession, ModalName, Notice, Product } from "../../types/merchant";
+import type { CommentRecord, LiveSession, ModalName, Notice, Product } from "../../types/merchant";
 import { money } from "../../utils/money";
 
 const modalPageSize = 5;
@@ -13,13 +13,15 @@ type MerchantModalProps = {
   orderId: string | null;
   products: Product[];
   currentLive: LiveSession | null;
+  comments: CommentRecord[];
   close: () => void;
   onNotice: (text: string, tone?: Notice["tone"]) => void;
   addProductToLive: (productId: string) => void;
   shipOrder: (orderId: string, payload: { company: string; trackingNo: string }) => void;
+  pending?: boolean;
 };
 
-export function MerchantModal({ modal, product, orderId, products, currentLive, close, onNotice, addProductToLive, shipOrder }: MerchantModalProps) {
+export function MerchantModal({ modal, product, orderId, products, currentLive, comments, close, onNotice, addProductToLive, shipOrder, pending = false }: MerchantModalProps) {
   const [shipForm, setShipForm] = useState({ company: "", trackingNo: "" });
   const [isClosing, setIsClosing] = useState(false);
   const [page, setPage] = useState(1);
@@ -32,7 +34,7 @@ export function MerchantModal({ modal, product, orderId, products, currentLive, 
   if (!modal) return null;
 
   const selectedProduct = product ?? products[0];
-  const queueProducts = products.filter((item) => ["竞拍中", "待开拍", "已成交"].includes(item.status));
+  const queueProducts = products.filter((item) => ["竞拍中", "待开拍", "讲解中", "即将开拍"].includes(item.status));
   const currentLiveProductIds = new Set(currentLive?.productIds ?? []);
   const addableProducts = products
     .filter((item) => ["待上架", "待开拍"].includes(item.status))
@@ -51,9 +53,14 @@ export function MerchantModal({ modal, product, orderId, products, currentLive, 
         {modal === "comment" && (
           <>
             <h2>评论管理</h2>
-            <p>实时评论数据会在接入直播间评论接口后展示。</p>
+            <p>当前直播间的全部评论。</p>
             <div className="message-list">
-              <span>暂无评论数据</span>
+              {comments.length ? comments.map((comment) => (
+                <div key={comment.id} className={comment.tone === "system" ? "comment-item system" : "comment-item"}>
+                  <strong>{comment.user}</strong>
+                  <p>{comment.text}</p>
+                </div>
+              )) : <span>暂无评论数据</span>}
             </div>
           </>
         )}
@@ -146,14 +153,14 @@ export function MerchantModal({ modal, product, orderId, products, currentLive, 
               </label>
               <button
                 className="btn primary"
-                disabled={!orderId || !shipForm.company || !shipForm.trackingNo.trim()}
+                disabled={pending || !orderId || !shipForm.company || !shipForm.trackingNo.trim()}
                 onClick={() => {
                   if (!orderId) return;
                   shipOrder(orderId, { company: shipForm.company, trackingNo: shipForm.trackingNo.trim() });
                   requestClose();
                 }}
               >
-                确认发货
+                {pending ? "处理中..." : "确认发货"}
               </button>
             </div>
           </>
@@ -169,12 +176,13 @@ export function MerchantModal({ modal, product, orderId, products, currentLive, 
                     <img src={item.image} alt={item.title} />
                     <strong>{item.title}</strong>
                     <button
+                      disabled={pending}
                       onClick={() => {
                         addProductToLive(item.id);
                         requestClose();
                       }}
                     >
-                      加入
+                      {pending ? "处理中..." : "加入"}
                     </button>
                   </div>
                 ))}

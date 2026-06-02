@@ -22,7 +22,6 @@ const AUTH_TOKEN_KEY = "livebidx.auth.token";
 const AUTH_USER_KEY = "livebidx.auth.user";
 
 export default function App() {
-  const merchant = useMerchantAdmin();
   const navigate = useNavigate();
   const location = useLocation();
   const [authUser, setAuthUser] = useState<AuthUser | null>(() => {
@@ -36,16 +35,27 @@ export default function App() {
     }
   });
   const [authReady, setAuthReady] = useState(false);
+  const merchant = useMerchantAdmin(authReady && Boolean(authUser), location.pathname);
 
   useEffect(() => {
     const token = localStorage.getItem(AUTH_TOKEN_KEY);
     if (!token) {
+      localStorage.removeItem(AUTH_USER_KEY);
+      setAuthUser(null);
       setAuthReady(true);
       return;
     }
 
     fetchCurrentUser(token)
       .then(({ user }) => {
+        if (user.role !== "HOST") {
+          localStorage.removeItem(AUTH_TOKEN_KEY);
+          localStorage.removeItem(AUTH_USER_KEY);
+          setAuthUser(null);
+          merchant.notify("该账号不是商家账号");
+          return;
+        }
+
         setAuthUser(user);
         localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
       })
@@ -58,6 +68,14 @@ export default function App() {
   }, []);
 
   function handleAuthenticated(response: AuthResponse) {
+    if (response.user.role !== "HOST") {
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+      localStorage.removeItem(AUTH_USER_KEY);
+      setAuthUser(null);
+      merchant.notify("该账号不是商家账号");
+      return;
+    }
+
     localStorage.setItem(AUTH_TOKEN_KEY, response.token);
     localStorage.setItem(AUTH_USER_KEY, JSON.stringify(response.user));
     window.dispatchEvent(new Event("livebidx-auth-changed"));
@@ -73,6 +91,33 @@ export default function App() {
     setAuthUser(null);
     merchant.notify("已退出登录");
     navigate("/login", { replace: true });
+  }
+
+  function exportOrdersCsv() {
+    const headers = ["订单号", "商品", "买家", "成交价", "运费", "实付", "直播场次", "下单时间", "支付状态", "订单状态"];
+    const rows = merchant.orders.map((order) => [
+      order.id,
+      order.productTitle,
+      order.buyer,
+      order.bidAmount,
+      order.shippingFee,
+      order.amount,
+      order.liveSession,
+      order.createdAt,
+      order.paymentStatus,
+      order.status
+    ]);
+    const csv = [headers, ...rows]
+      .map((row) => row.map((cell) => `"${String(cell).replace(/"/g, "\"\"")}"`).join(","))
+      .join("\n");
+    const blob = new Blob([`\ufeff${csv}`], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `livebidx-orders-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+    merchant.notify("订单已导出");
   }
 
   if (!authReady) {
@@ -106,7 +151,7 @@ export default function App() {
     >
       <Routes>
         <Route path="/" element={<Navigate to="/dashboard" replace />} />
-        <Route path="/dashboard" element={<DashboardPage products={merchant.products} orders={merchant.orders} liveSessions={merchant.liveSessions} activeLive={merchant.activeLive} username={authUser.nickname} onNotice={merchant.notify} />} />
+        <Route path="/dashboard" element={<DashboardPage products={merchant.products} orders={merchant.orders} liveSessions={merchant.liveSessions} activeLive={merchant.activeLive} username={authUser.nickname} onRefresh={merchant.refreshData} onNotice={merchant.notify} />} />
         <Route
           path="/live"
           element={
@@ -116,17 +161,18 @@ export default function App() {
               activeLive={merchant.activeLive}
               startLive={merchant.startLive}
               deleteLive={merchant.deleteLive}
+              pendingAction={merchant.pendingAction}
               onNotice={merchant.notify}
             />
           }
         />
         <Route
           path="/live/new"
-          element={<LiveEditorPage products={merchant.products} liveSessions={merchant.liveSessions} saveLive={merchant.saveLive} addProductToLive={merchant.addProductToLive} removeProductFromLive={merchant.removeProductFromLive} onNotice={merchant.notify} />}
+          element={<LiveEditorPage products={merchant.products} liveSessions={merchant.liveSessions} saveLive={merchant.saveLive} startLive={merchant.startLive} addProductToLive={merchant.addProductToLive} removeProductFromLive={merchant.removeProductFromLive} pendingAction={merchant.pendingAction} onNotice={merchant.notify} />}
         />
         <Route
           path="/live/:id/edit"
-          element={<LiveEditorPage products={merchant.products} liveSessions={merchant.liveSessions} saveLive={merchant.saveLive} addProductToLive={merchant.addProductToLive} removeProductFromLive={merchant.removeProductFromLive} onNotice={merchant.notify} />}
+          element={<LiveEditorPage products={merchant.products} liveSessions={merchant.liveSessions} saveLive={merchant.saveLive} startLive={merchant.startLive} addProductToLive={merchant.addProductToLive} removeProductFromLive={merchant.removeProductFromLive} pendingAction={merchant.pendingAction} onNotice={merchant.notify} />}
         />
         <Route
           path="/live/:id/report"
@@ -154,6 +200,7 @@ export default function App() {
               sendComment={merchant.sendComment}
               openModal={merchant.openModal}
               removeProductFromLive={merchant.removeProductFromLive}
+              pendingAction={merchant.pendingAction}
               onNotice={merchant.notify}
             />
           }
@@ -166,6 +213,8 @@ export default function App() {
               liveSessions={merchant.liveSessions}
               deleteProduct={merchant.deleteProduct}
               openModal={merchant.openModal}
+              onRefresh={merchant.refreshData}
+              pendingAction={merchant.pendingAction}
               onNotice={merchant.notify}
             />
           }
@@ -181,18 +230,20 @@ export default function App() {
               cancelAuction={merchant.cancelAuction}
               extendAuction={merchant.extendAuction}
               finishAuction={merchant.finishAuction}
+              pendingAction={merchant.pendingAction}
             />
           }
         />
-        <Route path="/orders" element={<OrdersPage orders={merchant.orders} exportOrders={() => merchant.notify("导出成功")} openModal={merchant.openModal} />} />
+        <Route path="/orders" element={<OrdersPage orders={merchant.orders} exportOrders={exportOrdersCsv} openModal={merchant.openModal} onRefresh={merchant.refreshData} />} />
         <Route
           path="/orders/:id"
           element={
             <OrderDetailPage
               orders={merchant.orders}
               closeOrder={merchant.closeOrder}
-              exportOrders={() => merchant.notify("导出成功")}
+              exportOrders={exportOrdersCsv}
               openModal={merchant.openModal}
+              pendingAction={merchant.pendingAction}
             />
           }
         />
@@ -207,12 +258,14 @@ export default function App() {
         orderId={merchant.modalOrderId}
         products={merchant.products}
         currentLive={merchant.currentLive}
+        comments={merchant.comments}
         close={merchant.closeModal}
         onNotice={merchant.notify}
         addProductToLive={merchant.addProductToLive}
         shipOrder={merchant.shipOrder}
+        pending={Boolean(merchant.pendingAction)}
       />
-      <ConfirmDialog confirm={merchant.confirmState} onCancel={merchant.closeConfirm} onConfirm={merchant.runConfirmed} />
+      <ConfirmDialog confirm={merchant.confirmState} onCancel={merchant.closeConfirm} onConfirm={merchant.runConfirmed} pending={Boolean(merchant.pendingAction)} />
     </MerchantLayout>
   );
 }

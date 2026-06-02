@@ -23,9 +23,25 @@ export async function payCustomerOrder(orderId: string, buyerId: string, include
 
     if (!address) throw new OrderServiceError("请先选择或新增收货地址", 409);
 
-    return order.status === "PAID"
-      ? tx.order.update({ where: { id: order.id }, data: { addressId: address.id }, include })
-      : tx.order.update({ where: { id: order.id }, data: { status: "PAID", addressId: address.id }, include });
+    if (order.status === "PAID") {
+      return tx.order.update({ where: { id: order.id }, data: { addressId: address.id }, include });
+    }
+
+    const updated = await tx.order.updateMany({
+      where: { id: order.id, buyerId, status: "PENDING_PAYMENT" },
+      data: { status: "PAID", addressId: address.id }
+    });
+
+    if (updated.count === 1) {
+      return tx.order.findUniqueOrThrow({ where: { id: order.id }, include });
+    }
+
+    const latest = await tx.order.findFirst({ where: { id: order.id, buyerId } });
+    if (latest?.status === "PAID") {
+      return tx.order.update({ where: { id: order.id }, data: { addressId: address.id }, include });
+    }
+    if (latest?.status === "CANCELLED") throw new OrderServiceError("订单已取消，无法支付", 409);
+    throw new OrderServiceError("当前订单状态已变化，请刷新后重试", 409);
   });
 
   await emitAuctionState(paidOrder.auctionId);
@@ -44,9 +60,17 @@ export async function assignCustomerOrderAddress(orderId: string, buyerId: strin
     throw new OrderServiceError("当前订单状态不能修改收货地址", 409);
   }
 
-  return prisma.order.update({
+  const updated = await prisma.order.updateMany({
+    where: { id: order.id, buyerId, status: { in: ["PENDING_PAYMENT", "PAID"] } },
+    data: { addressId: address.id }
+  });
+
+  if (updated.count === 0) {
+    throw new OrderServiceError("当前订单状态已变化，请刷新后重试", 409);
+  }
+
+  return prisma.order.findUniqueOrThrow({
     where: { id: order.id },
-    data: { addressId: address.id },
     include
   });
 }

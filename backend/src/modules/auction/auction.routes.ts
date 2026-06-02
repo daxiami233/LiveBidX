@@ -9,13 +9,31 @@ import {
   emitAuctionEnded,
   emitAuctionState,
   emitLiveAuctions,
+  emitLiveAuctionsSoon,
   emitLiveSessionState,
-  releaseAuctionLock
+  releaseAuctionLock,
+  assertRateLimit
 } from "../../realtime/auctionGateway.js";
-import { calculateBidUpdate } from "./bidRules.js";
-import { advanceLiveAfterAuction, AuctionExpiredError, closeAuction } from "./auction.service.js";
+import { advanceLiveAfterAuction, AuctionExpiredError, closeAuction, placeAuctionBid, settleExpiredAuction } from "./auction.service.js";
+import { DB_INT_MAX, isPositiveDbInt } from "../../utils/http.js";
+import { productSummarySelect } from "../product/product.select.js";
+import { logger } from "../../utils/logger.js";
 
 const router = Router();
+const MAX_AUTO_EXTEND_COUNT = 10;
+const auctionDetailInclude = {
+  product: { select: productSummarySelect },
+  liveSession: true,
+  host: { select: { id: true, nickname: true } },
+  highestBidder: { select: { id: true, nickname: true } },
+  order: true,
+  bids: {
+    orderBy: { createdAt: "desc" as const },
+    take: 20,
+    include: { user: { select: { id: true, nickname: true } } }
+  },
+  _count: { select: { bids: true } }
+};
 
 // 包装异步路由，把异常交给 Express 统一错误处理中间件。
 function asyncHandler(handler: (req: Request, res: Response, next: NextFunction) => Promise<void>) {
@@ -34,6 +52,43 @@ function toAuctionDto(auction: any) {
   };
 }
 
+function toAuctionDtoForUser(auction: any, user: { id: string; role: string }) {
+  if (!auction) return auction;
+  const canSeeOrder = user.role === "HOST" && auction.hostId === user.id
+    || auction.order?.buyerId === user.id;
+
+  return toAuctionDto({
+    ...auction,
+    order: canSeeOrder ? auction.order : undefined
+  });
+}
+
+function isAuctionVisibleToUser(auction: { status: string; hostId: string; highestBidderId?: string | null; bids?: Array<{ userId: string }> }, user: { id: string; role: string }) {
+  if (user.role === "HOST") return auction.hostId === user.id;
+  if (auction.status === "RUNNING") return true;
+  return auction.highestBidderId === user.id || (auction.bids ?? []).some((bid) => bid.userId === user.id);
+}
+
+function getClientIp(req: Request) {
+  return req.ip || req.socket.remoteAddress || "unknown";
+}
+
+function getDeviceId(req: Request): string {
+  const header = req.headers["x-device-id"];
+  return Array.isArray(header) ? header[0] ?? "unknown" : header || "unknown";
+}
+
+function runAfterResponse(task: () => Promise<void>, label: string) {
+  void task().catch((error) => logger.error(label, { error }));
+}
+
+async function emitAuctionSettlement(auction: { id: string; liveSessionId: string | null; productId: string }) {
+  if (auction.liveSessionId) {
+    await emitLiveSessionState(auction.liveSessionId);
+  }
+  await emitAuctionEnded(auction.id);
+}
+
 // 获取直播大厅中正在进行的竞拍。
 router.get(
   "/live",
@@ -43,7 +98,7 @@ router.get(
       where: { status: "RUNNING" },
       orderBy: { createdAt: "desc" },
       include: {
-        product: true,
+        product: { select: productSummarySelect },
         liveSession: true,
         host: { select: { id: true, nickname: true } },
         highestBidder: { select: { id: true, nickname: true } },
@@ -71,7 +126,7 @@ router.get(
       skip: (page - 1) * pageSize,
       take: pageSize,
       include: {
-        product: true,
+        product: { select: productSummarySelect },
         liveSession: true,
         highestBidder: { select: { id: true, nickname: true } },
         bids: {
@@ -97,7 +152,7 @@ router.get(
     const auction = await prisma.auction.findUnique({
       where: { id: req.params.id },
       include: {
-        product: true,
+        product: { select: productSummarySelect },
         liveSession: true,
         host: { select: { id: true, nickname: true } },
         highestBidder: { select: { id: true, nickname: true } },
@@ -111,22 +166,18 @@ router.get(
       }
     });
 
-    if (!auction) {
-      res.status(404).json({ message: "竞拍不存在" });
+    if (!auction || !isAuctionVisibleToUser(auction, res.locals.user)) {
+      res.status(404).json({ message: "竞拍不存在或无权限" });
       return;
     }
 
     if (auction.status === "RUNNING" && auction.endTime && auction.endTime.getTime() <= Date.now()) {
-      await closeAuction(auction.id);
-      if (auction.liveSessionId) {
-        await advanceLiveAfterAuction(auction.liveSessionId, auction.productId);
-        await emitLiveSessionState(auction.liveSessionId);
-      }
-      await emitAuctionEnded(auction.id);
+      await settleExpiredAuction(auction);
+      await emitAuctionSettlement(auction);
       const endedAuction = await prisma.auction.findUnique({
         where: { id: req.params.id },
         include: {
-          product: true,
+          product: { select: productSummarySelect },
           liveSession: true,
           host: { select: { id: true, nickname: true } },
           highestBidder: { select: { id: true, nickname: true } },
@@ -139,11 +190,11 @@ router.get(
           _count: { select: { bids: true } }
         }
       });
-      res.json({ auction: toAuctionDto(endedAuction) });
+      res.json({ auction: toAuctionDtoForUser(endedAuction, res.locals.user) });
       return;
     }
 
-    res.json({ auction: toAuctionDto(auction) });
+    res.json({ auction: toAuctionDtoForUser(auction, res.locals.user) });
   })
 );
 
@@ -165,7 +216,13 @@ router.post(
       return;
     }
 
-    const durationSeconds = Math.max(30, Math.min(7200, Number(req.body.durationSeconds ?? product.durationSec)));
+    const requestedDurationSeconds = Number(req.body.durationSeconds ?? product.durationSec);
+    if (!Number.isFinite(requestedDurationSeconds) || requestedDurationSeconds <= 0) {
+      res.status(400).json({ message: "竞拍时长无效" });
+      return;
+    }
+    const durationSeconds = Math.max(30, Math.min(7200, Math.round(requestedDurationSeconds)));
+    const maxDurationSec = Math.min(7200, durationSeconds + Math.max(0, product.autoExtendSec) * MAX_AUTO_EXTEND_COUNT);
 
     const running = await prisma.auction.findFirst({
       where: { productId, status: "RUNNING" }
@@ -179,7 +236,7 @@ router.post(
     let live: any = null;
     if (liveSessionId) {
       live = await prisma.liveSession.findFirst({
-        where: { id: liveSessionId, hostId: res.locals.user.id, status: "LIVE" },
+        where: { id: liveSessionId, hostId: res.locals.user.id, status: { in: ["LIVE", "PAUSED"] } },
         include: { products: true }
       });
       if (!live) {
@@ -219,12 +276,15 @@ router.post(
         minIncrement: product.minIncrement,
         capPrice: product.capPrice,
         autoExtendSec: product.autoExtendSec,
+        autoExtendCount: 0,
+        maxAutoExtendCount: MAX_AUTO_EXTEND_COUNT,
+        maxDurationSec,
         deposit: product.deposit,
         startTime: now,
         endTime: new Date(now.getTime() + durationSeconds * 1000)
       },
       include: {
-        product: true,
+        product: { select: productSummarySelect },
         liveSession: true,
         highestBidder: { select: { id: true, nickname: true } },
         _count: { select: { bids: true } }
@@ -236,14 +296,15 @@ router.post(
         where: { id: live.id },
         data: { activeAuctionProductId: product.id, currentProductId: product.id }
       });
-      await emitLiveSessionState(live.id);
     }
 
     await cacheAuctionState(auction);
-    await emitLiveAuctions();
-    await emitAuctionState(auction.id);
-
     res.status(201).json({ auction: toAuctionDto(auction) });
+    runAfterResponse(async () => {
+      if (live) await emitLiveSessionState(live.id);
+      await emitLiveAuctionsSoon();
+      await emitAuctionState(auction.id);
+    }, "emit_auction_started_failed");
   })
 );
 
@@ -255,29 +316,34 @@ router.post(
   asyncHandler(async (req, res) => {
     const auction = await prisma.auction.findFirst({
       where: { id: req.params.id, hostId: res.locals.user.id },
-      include: { product: true, liveSession: true, highestBidder: { select: { id: true, nickname: true } }, order: true, _count: { select: { bids: true } } }
+      include: { product: { select: productSummarySelect }, liveSession: true, highestBidder: { select: { id: true, nickname: true } }, order: true, _count: { select: { bids: true } } }
     });
 
     if (!auction) {
       res.status(404).json({ message: "竞拍不存在或无权限" });
       return;
     }
+    if (auction.status !== "RUNNING") {
+      res.status(409).json({ message: "只有正在竞拍的拍品可以结束" });
+      return;
+    }
 
-    await closeAuction(auction.id, new Date());
+    const closed = await closeAuction(auction.id, new Date());
 
-    if (auction.liveSessionId) {
+    if (closed && auction.liveSessionId) {
       await advanceLiveAfterAuction(auction.liveSessionId, auction.productId);
-      await emitLiveSessionState(auction.liveSessionId);
     }
 
     const ended = await prisma.auction.findUnique({
       where: { id: auction.id },
-      include: { product: true, liveSession: true, highestBidder: { select: { id: true, nickname: true } }, order: true, _count: { select: { bids: true } } }
+      include: { product: { select: productSummarySelect }, liveSession: true, highestBidder: { select: { id: true, nickname: true } }, order: true, _count: { select: { bids: true } } }
     });
 
-    await emitAuctionEnded(auction.id);
-
     res.json({ auction: toAuctionDto(ended) });
+    runAfterResponse(async () => {
+      if (auction.liveSessionId) await emitLiveSessionState(auction.liveSessionId);
+      await emitAuctionEnded(auction.id);
+    }, "emit_auction_ended_failed");
   })
 );
 
@@ -288,7 +354,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const auction = await prisma.auction.findFirst({
       where: { id: req.params.id, hostId: res.locals.user.id },
-      include: { product: true, liveSession: true, highestBidder: { select: { id: true, nickname: true } }, _count: { select: { bids: true } } }
+      include: { product: { select: productSummarySelect }, liveSession: true, highestBidder: { select: { id: true, nickname: true } }, _count: { select: { bids: true } } }
     });
 
     if (!auction) {
@@ -303,16 +369,18 @@ router.post(
     const cancelled = await prisma.auction.update({
       where: { id: auction.id },
       data: { status: "CANCELLED", endTime: new Date() },
-      include: { product: true, liveSession: true, highestBidder: { select: { id: true, nickname: true } }, _count: { select: { bids: true } } }
+      include: { product: { select: productSummarySelect }, liveSession: true, highestBidder: { select: { id: true, nickname: true } }, _count: { select: { bids: true } } }
     });
 
     if (auction.liveSessionId) {
       await advanceLiveAfterAuction(auction.liveSessionId, auction.productId);
-      await emitLiveSessionState(auction.liveSessionId);
     }
 
-    await emitAuctionEnded(auction.id);
     res.json({ auction: toAuctionDto(cancelled), message: "竞拍已取消" });
+    runAfterResponse(async () => {
+      if (auction.liveSessionId) await emitLiveSessionState(auction.liveSessionId);
+      await emitAuctionEnded(auction.id);
+    }, "emit_auction_cancelled_failed");
   })
 );
 
@@ -332,11 +400,24 @@ router.post(
     }
 
     const base = auction.endTime && auction.endTime.getTime() > Date.now() ? auction.endTime : new Date();
+    const nextEndTime = new Date(base.getTime() + seconds * 1000);
+    if (auction.startTime && auction.maxDurationSec && nextEndTime.getTime() > auction.startTime.getTime() + auction.maxDurationSec * 1000) {
+      res.status(409).json({ message: "延长后会超过本场竞拍最大时长" });
+      return;
+    }
+    if (auction.autoExtendCount >= auction.maxAutoExtendCount) {
+      res.status(409).json({ message: "本场竞拍延时次数已达上限" });
+      return;
+    }
+
     const updated = await prisma.auction.update({
       where: { id: auction.id },
-      data: { endTime: new Date(base.getTime() + seconds * 1000) },
+      data: {
+        endTime: nextEndTime,
+        autoExtendCount: { increment: 1 }
+      },
       include: {
-        product: true,
+        product: { select: productSummarySelect },
         liveSession: true,
         host: { select: { id: true, nickname: true } },
         highestBidder: { select: { id: true, nickname: true } },
@@ -350,8 +431,8 @@ router.post(
     });
 
     await cacheAuctionState(updated);
-    await emitAuctionState(updated.id, "auction_extended");
     res.json({ auction: toAuctionDto(updated), message: `已延长 ${seconds} 秒` });
+    runAfterResponse(() => emitAuctionState(updated.id, "auction_extended"), "emit_auction_extended_failed");
   })
 );
 
@@ -363,114 +444,44 @@ router.post(
   asyncHandler(async (req, res) => {
     const amount = Number(req.body.amount);
 
-    if (!Number.isFinite(amount)) {
+    if (!Number.isFinite(amount) || !isPositiveDbInt(Math.round(amount)) || amount > DB_INT_MAX) {
       res.status(400).json({ message: "出价金额无效" });
       return;
     }
 
+    const ip = getClientIp(req);
+    const deviceId = getDeviceId(req);
+    assertRateLimit(`bid:user:${res.locals.user.id}`, 1, 1_500, "出价太频繁，请稍后再试");
+    assertRateLimit(`bid:ip:${ip}`, 200, 1_000, "出价太频繁，请稍后再试");
+    assertRateLimit(`bid:device:${deviceId}`, 20, 1_000, "出价太频繁，请稍后再试");
+    assertRateLimit(`bid:auction:${req.params.id}`, 200, 1_000, "当前出价人数较多，请稍后再试");
+
     const { lockId } = await acquireAuctionLock(req.params.id);
 
     try {
-      const result = await prisma.$transaction(async (tx) => {
-        const auction = await tx.auction.findUnique({
-          where: { id: req.params.id }
-        });
-
-        if (!auction || auction.status !== "RUNNING") {
-          throw new Error("竞拍未开始或已结束");
-        }
-
-        if (auction.endTime && auction.endTime.getTime() <= Date.now()) {
-          throw new AuctionExpiredError({ id: auction.id, liveSessionId: auction.liveSessionId, productId: auction.productId });
-        }
-
-        const bidUpdate = calculateBidUpdate({
-          amount,
-          currentPrice: auction.currentPrice,
-          minIncrement: auction.minIncrement,
-          capPrice: auction.capPrice,
-          endTime: auction.endTime,
-          autoExtendSec: auction.autoExtendSec
-        });
-
-        await tx.bid.create({
-          data: {
-            auctionId: auction.id,
-            userId: res.locals.user.id,
-            amount: bidUpdate.amount
-          },
-        });
-
-        const updated = await tx.auction.updateMany({
-          where: { id: auction.id, status: "RUNNING" },
-          data: {
-            currentPrice: bidUpdate.amount,
-            highestBidderId: res.locals.user.id,
-            endTime: bidUpdate.nextEndTime
-          }
-        });
-        if (updated.count === 0) {
-          throw new Error("竞拍已结束");
-        }
-
-        const updatedAuction = await tx.auction.findUnique({
-          where: { id: auction.id },
-          include: {
-            product: true,
-            host: { select: { id: true, nickname: true } },
-            highestBidder: { select: { id: true, nickname: true } },
-            bids: {
-              orderBy: { createdAt: "desc" },
-              take: 20,
-              include: { user: { select: { id: true, nickname: true } } }
-            },
-            _count: { select: { bids: true } }
-          }
-        });
-        if (!updatedAuction) throw new Error("竞拍不存在");
-        return updatedAuction;
-      }).catch(async (error) => {
+      const result = await placeAuctionBid(req.params.id, res.locals.user.id, amount).catch(async (error) => {
         if (error instanceof AuctionExpiredError) {
-          await closeAuction(error.auction.id);
-          if (error.auction.liveSessionId) {
-            await advanceLiveAfterAuction(error.auction.liveSessionId, error.auction.productId);
-            await emitLiveSessionState(error.auction.liveSessionId);
-          }
-          await emitAuctionEnded(error.auction.id);
+          await settleExpiredAuction(error.auction);
+          await emitAuctionSettlement(error.auction);
         }
         throw error;
       });
 
-      if (result.capPrice && result.currentPrice >= result.capPrice) {
-        await closeAuction(result.id, new Date());
-        if (result.liveSessionId) {
-          await advanceLiveAfterAuction(result.liveSessionId, result.productId);
-          await emitLiveSessionState(result.liveSessionId);
-        }
-        await emitAuctionEnded(result.id);
-        const ended = await prisma.auction.findUnique({
-          where: { id: result.id },
-          include: {
-            product: true,
-            host: { select: { id: true, nickname: true } },
-            highestBidder: { select: { id: true, nickname: true } },
-            bids: {
-              orderBy: { createdAt: "desc" },
-              take: 20,
-              include: { user: { select: { id: true, nickname: true } } }
-            },
-            _count: { select: { bids: true } }
-          }
-        });
-        res.status(201).json({ auction: toAuctionDto(ended) });
+      if (result.ended && result.auction) {
+        await emitAuctionSettlement(result.auction);
+        res.status(201).json({ auction: toAuctionDto(result.auction) });
         return;
       }
 
-      await cacheAuctionState(result);
-      await emitAuctionState(result.id, "bid_update");
-      await emitLiveAuctions();
+      if (!result.auction) {
+        throw new Error("竞拍不存在");
+      }
 
-      res.status(201).json({ auction: toAuctionDto(result) });
+      await cacheAuctionState(result.auction);
+      await emitAuctionState(result.auction.id, "bid_update");
+      await emitLiveAuctionsSoon();
+
+      res.status(201).json({ auction: toAuctionDto(result.auction) });
     } finally {
       await releaseAuctionLock(req.params.id, lockId);
     }

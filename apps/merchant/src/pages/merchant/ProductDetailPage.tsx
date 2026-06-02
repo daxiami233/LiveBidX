@@ -12,9 +12,10 @@ type ProductDetailPageProps = {
   cancelAuction: (id: string) => void;
   extendAuction: (id: string, seconds: number) => void;
   finishAuction: (id: string) => void;
+  pendingAction?: string | null;
 };
 
-export function ProductDetailPage({ products, bidRecords, cancelAuction, extendAuction, finishAuction }: ProductDetailPageProps) {
+export function ProductDetailPage({ products, bidRecords, cancelAuction, extendAuction, finishAuction, pendingAction }: ProductDetailPageProps) {
   const navigate = useNavigate();
   const location = useLocation();
   const { id } = useParams();
@@ -68,17 +69,17 @@ export function ProductDetailPage({ products, bidRecords, cancelAuction, extendA
             <b>{product.progress}%</b>
           </div>
           <div className="button-row wrap">
-            <Button tone="primary" onClick={() => navigate("/live/console")}>进入控制台</Button>
-            <Button tone="danger" disabled={product.status !== "竞拍中"} onClick={() => cancelAuction(product.id)}>取消竞拍</Button>
-            <Button disabled={product.status !== "竞拍中"} onClick={() => extendAuction(product.id, 20)}>延长时间</Button>
+            <Button tone="primary" disabled={Boolean(pendingAction)} onClick={() => navigate("/live/console")}>进入控制台</Button>
+            <Button tone="danger" disabled={Boolean(pendingAction) || product.status !== "竞拍中"} onClick={() => cancelAuction(product.id)}>{pendingAction === `cancel-auction:${product.id}` ? "取消中..." : "取消竞拍"}</Button>
+            <Button disabled={Boolean(pendingAction) || product.status !== "竞拍中"} onClick={() => extendAuction(product.id, 20)}>{pendingAction === `extend-auction:${product.id}` ? "延长中..." : "延长时间"}</Button>
             <Button
-              disabled={product.status !== "竞拍中"}
+              disabled={Boolean(pendingAction) || product.status !== "竞拍中"}
               onClick={() => {
                 finishAuction(product.id);
                 navigate("/orders", { state: { tab: "待支付" } });
               }}
             >
-              结束本轮
+              {pendingAction === `finish-auction:${product.id}` ? "结束中..." : "结束本轮"}
             </Button>
             {product.orderId && <Button onClick={() => navigate(`/orders/${product.orderId}`, { state: { returnTo: location.pathname, returnLabel: "返回竞拍详情" } })}>查看订单</Button>}
           </div>

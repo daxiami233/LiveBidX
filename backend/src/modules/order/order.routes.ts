@@ -5,12 +5,14 @@ import { requireRole } from "../../middleware/role.js";
 import { emitAuctionState } from "../../realtime/auctionGateway.js";
 import { asyncHandler } from "../../utils/http.js";
 import { OrderServiceError, payCustomerOrder } from "./order.service.js";
+import { productSummarySelect } from "../product/product.select.js";
+import { logger } from "../../utils/logger.js";
 
 const router = Router();
 
 const orderInclude = {
   address: true,
-  product: true,
+  product: { select: productSummarySelect },
   auction: {
     include: {
       liveSession: { select: { id: true, title: true } },
@@ -19,6 +21,10 @@ const orderInclude = {
     }
   }
 };
+
+function runAfterResponse(task: () => Promise<void>, label: string) {
+  void task().catch((error) => logger.error(label, { error }));
+}
 
 router.get(
   "/host",
@@ -110,14 +116,22 @@ router.post(
       return;
     }
 
-    const cancelled = await prisma.order.update({
+    const updated = await prisma.order.updateMany({
+      where: { id: order.id, status: "PENDING_PAYMENT" },
+      data: { status: "CANCELLED" }
+    });
+    if (updated.count === 0) {
+      res.status(409).json({ message: "订单状态已变化，请刷新后重试" });
+      return;
+    }
+
+    const cancelled = await prisma.order.findUniqueOrThrow({
       where: { id: order.id },
-      data: { status: "CANCELLED" },
       include: orderInclude
     });
 
-    await emitAuctionState(cancelled.auctionId);
     res.json({ order: cancelled, message: "订单已取消" });
+    runAfterResponse(() => emitAuctionState(cancelled.auctionId), "emit_order_cancelled_failed");
   })
 );
 
@@ -140,14 +154,22 @@ router.post(
       return;
     }
 
-    const closed = await prisma.order.update({
+    const updated = await prisma.order.updateMany({
+      where: { id: order.id, status: "PENDING_PAYMENT" },
+      data: { status: "CANCELLED" }
+    });
+    if (updated.count === 0) {
+      res.status(409).json({ message: "订单状态已变化，请刷新后重试" });
+      return;
+    }
+
+    const closed = await prisma.order.findUniqueOrThrow({
       where: { id: order.id },
-      data: { status: "CANCELLED" },
       include: orderInclude
     });
 
-    await emitAuctionState(closed.auctionId);
     res.json({ order: closed, message: "订单已关闭" });
+    runAfterResponse(() => emitAuctionState(closed.auctionId), "emit_order_closed_failed");
   })
 );
 
@@ -176,14 +198,22 @@ router.post(
       return;
     }
 
-    const shipped = await prisma.order.update({
-      where: { id: order.id },
+    const updated = await prisma.order.updateMany({
+      where: { id: order.id, status: "PAID" },
       data: {
         status: "SHIPPED",
         shippingCompany: company,
         trackingNo,
         shippedAt: new Date()
-      },
+      }
+    });
+    if (updated.count === 0) {
+      res.status(409).json({ message: "订单状态已变化，请刷新后重试" });
+      return;
+    }
+
+    const shipped = await prisma.order.findUniqueOrThrow({
+      where: { id: order.id },
       include: orderInclude
     });
 
@@ -212,14 +242,22 @@ router.post(
       res.status(404).json({ message: "订单不存在或无权限" });
       return;
     }
-    if (!["PAID", "SHIPPED"].includes(order.status)) {
-      res.status(409).json({ message: "当前订单状态不能完成" });
+    if (order.status !== "SHIPPED") {
+      res.status(409).json({ message: "只有已发货订单可以完成" });
       return;
     }
 
-    const completed = await prisma.order.update({
+    const updated = await prisma.order.updateMany({
+      where: { id: order.id, status: "SHIPPED" },
+      data: { status: "COMPLETED" }
+    });
+    if (updated.count === 0) {
+      res.status(409).json({ message: "订单状态已变化，请刷新后重试" });
+      return;
+    }
+
+    const completed = await prisma.order.findUniqueOrThrow({
       where: { id: order.id },
-      data: { status: "COMPLETED" },
       include: orderInclude
     });
 

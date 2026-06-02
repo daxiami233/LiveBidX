@@ -7,9 +7,10 @@ type ConfirmDialogProps = {
   confirm: ConfirmState | null;
   onCancel: () => void;
   onConfirm: () => void;
+  pending?: boolean;
 };
 
-export function ConfirmDialog({ confirm, onCancel, onConfirm }: ConfirmDialogProps) {
+export function ConfirmDialog({ confirm, onCancel, onConfirm, pending = false }: ConfirmDialogProps) {
   const [isClosing, setIsClosing] = useState(false);
 
   useEffect(() => {
@@ -34,8 +35,8 @@ export function ConfirmDialog({ confirm, onCancel, onConfirm }: ConfirmDialogPro
         <p>{confirm.message}</p>
         <div className="button-row confirm-actions">
           <Button onClick={requestCancel}>{confirm.cancelText ?? "取消"}</Button>
-          <Button tone={danger ? "danger" : "primary"} onClick={onConfirm}>
-            {confirm.confirmText ?? "确认"}
+          <Button tone={danger ? "danger" : "primary"} onClick={onConfirm} disabled={pending}>
+            {pending ? "处理中..." : confirm.confirmText ?? "确认"}
           </Button>
         </div>
       </section>

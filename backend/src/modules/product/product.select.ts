@@ -1,0 +1,20 @@
+export const productSummarySelect = {
+  id: true,
+  hostId: true,
+  title: true,
+  category: true,
+  imageUrl: true,
+  description: true,
+  startPrice: true,
+  deposit: true,
+  minIncrement: true,
+  capPrice: true,
+  durationSec: true,
+  autoExtendSec: true,
+  shippingFee: true,
+  plannedAt: true,
+  estimate: true,
+  status: true,
+  createdAt: true,
+  updatedAt: true
+} as const;

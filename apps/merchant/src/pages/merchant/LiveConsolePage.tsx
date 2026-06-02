@@ -32,7 +32,7 @@ type LiveConsolePageProps = {
   currentExplainProduct: Product | null;
   bidRecords: BidRecord[];
   comments: CommentRecord[];
-  startLive: (liveId?: string) => boolean;
+  startLive: (liveId?: string, onStarted?: () => void) => boolean;
   endLive: (liveId?: string) => boolean;
   selectProductForLive: (id: string) => boolean;
   startAuction: (id: string) => boolean;
@@ -42,6 +42,7 @@ type LiveConsolePageProps = {
   sendComment: (text: string) => boolean;
   openModal: (modal: ModalName, product?: Product) => void;
   removeProductFromLive: (productId: string, liveId?: string) => void;
+  pendingAction?: string | null;
   onNotice: (text: string, tone?: Notice["tone"]) => void;
 };
 
@@ -64,6 +65,7 @@ export function LiveConsolePage({
   sendComment,
   openModal,
   removeProductFromLive,
+  pendingAction,
   onNotice
 }: LiveConsolePageProps) {
   const navigate = useNavigate();
@@ -83,13 +85,11 @@ export function LiveConsolePage({
       竞拍中: 0,
       待开拍: 1,
       讲解中: 2,
-      已成交: 3,
-      流拍: 4,
-      已取消: 5
+      即将开拍: 3
     };
 
     return liveProducts
-      .filter((product) => product.status === "竞拍中" || product.status === "待开拍" || product.status === "讲解中" || product.status === "已成交" || product.status === "流拍" || product.status === "已取消")
+      .filter((product) => product.status === "竞拍中" || product.status === "待开拍" || product.status === "讲解中" || product.status === "即将开拍")
       .sort((a, b) => {
         const activeA = activeLive?.activeAuctionProductId === a.id ? -1 : 0;
         const activeB = activeLive?.activeAuctionProductId === b.id ? -1 : 0;
@@ -100,11 +100,13 @@ export function LiveConsolePage({
   const current = activeAuctionProduct ?? currentExplainProduct ?? null;
   const pagedQueueProducts = queueProducts.slice((queuePage - 1) * consoleQueuePageSize, queuePage * consoleQueuePageSize);
   const isRunning = Boolean(activeLive);
+  const isPaused = activeLive?.status === "等待恢复";
   const isAuctionRunning = Boolean(activeAuctionProduct);
   const startDisabledReason = !isRunning ? "请先开始直播" : !current ? "没有可竞拍的当前拍品" : isAuctionRunning ? "当前拍品正在竞拍中" : "";
   const bids = bidRecords.filter((item) => item.productId === current?.id).slice(0, 5);
   const leaders = [...bids].sort((a, b) => b.amount - a.amount).slice(0, 3);
-  const visibleComments = isRunning ? comments.slice(0, 5) : [];
+  const visibleComments = isRunning ? comments.slice(-5).reverse() : [];
+  const pending = Boolean(pendingAction);
 
   if (!isRunning) {
     if (scheduledLives.length) {
@@ -177,7 +179,7 @@ export function LiveConsolePage({
                         </td>
                         <td>
                           <div className="live-row-actions">
-                            <Button onClick={() => startLive(item.id)}>开始直播</Button>
+                            <Button disabled={pending} onClick={() => startLive(item.id)}>{pendingAction === `start-live:${item.id}` ? "开始中..." : "开始直播"}</Button>
                             <Button onClick={() => navigate(`/live/${item.id}/edit?from=scheduled`)}>编辑</Button>
                           </div>
                         </td>
@@ -233,7 +235,7 @@ export function LiveConsolePage({
               <div className="console-current-auction">
                 <img src={current.image} alt={current.title} />
                 <div>
-                  <Tag>{isAuctionRunning ? "竞拍中" : "待开拍"}</Tag>
+                  <Tag>{isAuctionRunning ? "竞拍中" : isPaused ? "等待恢复" : "待开拍"}</Tag>
                   <h3>{current.title}</h3>
                   <p>{current.description || "商家暂未填写商品描述"}</p>
                   <div className="console-product-tags">
@@ -254,19 +256,19 @@ export function LiveConsolePage({
               <span>倒计时 <b>{isAuctionRunning && current ? current.remaining : "--"}</b></span>
             </div>
             <div className="console-action-row">
-              <Button tone={isRunning ? "danger" : "primary"} onClick={() => (isRunning && activeLive ? endLive(activeLive.id) : startLive(live?.id))}>
-                <Play size={16} /> {isRunning ? "结束直播" : "开始直播"}
+              <Button tone={isRunning ? "danger" : "primary"} disabled={pending} onClick={() => (isRunning && activeLive ? endLive(activeLive.id) : startLive(live?.id))}>
+                <Play size={16} /> {pendingAction?.startsWith("end-live:") ? "结束中..." : pendingAction?.startsWith("start-live:") ? "开始中..." : isRunning ? "结束直播" : "开始直播"}
               </Button>
-              <Button disabled={Boolean(startDisabledReason)} onClick={() => current && startAuction(current.id)}>开始竞拍</Button>
+              <Button disabled={pending || Boolean(startDisabledReason)} onClick={() => current && startAuction(current.id)}>{current && pendingAction === `start-auction:${current.id}` ? "开始中..." : "开始竞拍"}</Button>
               {startDisabledReason && <span className="action-hint">{startDisabledReason}</span>}
-              <Button disabled={!activeAuctionProduct} onClick={() => activeAuctionProduct && extendAuction(activeAuctionProduct.id, Number(extendValue))}>延长时间</Button>
+              <Button disabled={pending || !activeAuctionProduct} onClick={() => activeAuctionProduct && extendAuction(activeAuctionProduct.id, Number(extendValue))}>{pendingAction?.startsWith("extend-auction:") ? "延长中..." : "延长时间"}</Button>
               <select value={extendValue} onChange={(event) => setExtendValue(event.target.value)} aria-label="延长时间">
                 <option value="10">10 秒</option>
                 <option value="20">20 秒</option>
                 <option value="30">30 秒</option>
               </select>
-              <Button disabled={!activeAuctionProduct} onClick={() => activeAuctionProduct && cancelAuction(activeAuctionProduct.id)}>取消竞拍</Button>
-              <Button disabled={!activeAuctionProduct} onClick={() => activeAuctionProduct && finishAuction(activeAuctionProduct.id)}>结束本轮</Button>
+              <Button disabled={pending || !activeAuctionProduct} onClick={() => activeAuctionProduct && cancelAuction(activeAuctionProduct.id)}>{pendingAction?.startsWith("cancel-auction:") ? "取消中..." : "取消竞拍"}</Button>
+              <Button disabled={pending || !activeAuctionProduct} onClick={() => activeAuctionProduct && finishAuction(activeAuctionProduct.id)}>{pendingAction?.startsWith("finish-auction:") ? "结束中..." : "结束本轮"}</Button>
             </div>
           </section>
 
@@ -358,9 +360,10 @@ export function LiveConsolePage({
             {visibleComments.length ? (
               <div className="comment-stream">
                 {visibleComments.map((comment) => (
-                  <p key={comment.id} className={comment.tone === "system" ? "system" : ""}>
-                    <b>{comment.user}：</b>{comment.text}
-                  </p>
+                  <div key={comment.id} className={comment.tone === "system" ? "comment-item system" : "comment-item"}>
+                    <strong>{comment.user}</strong>
+                    <p>{comment.text}</p>
+                  </div>
                 ))}
               </div>
             ) : (

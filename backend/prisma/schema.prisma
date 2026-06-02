@@ -12,6 +12,11 @@ enum UserRole {
   HOST
 }
 
+enum EmailVerificationPurpose {
+  REGISTER
+  RESET_PASSWORD
+}
+
 enum ProductStatus {
   DRAFT
   REVIEWING
@@ -37,7 +42,9 @@ enum OrderStatus {
 enum LiveSessionStatus {
   SCHEDULED
   LIVE
+  PAUSED
   ENDED
+  CANCELLED
 }
 
 model User {
@@ -46,6 +53,7 @@ model User {
   email        String   @unique
   passwordHash String
   passwordSalt String
+  tokenVersion Int      @default(0)
   role         UserRole @default(CUSTOMER)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
@@ -58,8 +66,51 @@ model User {
   orders         Order[]
   addresses      Address[]
   liveComments   LiveComment[]
+  following      Follow[]          @relation("CustomerFollows")
+  followers      Follow[]          @relation("HostFollowers")
+  liveReminders  LiveReminder[]    @relation("CustomerLiveReminders")
 
   @@index([role])
+}
+
+model EmailVerificationCode {
+  id        String                   @id @default(cuid())
+  email     String
+  purpose   EmailVerificationPurpose
+  codeHash  String
+  expiresAt DateTime
+  createdAt DateTime                 @default(now())
+
+  @@unique([email, purpose])
+  @@index([expiresAt])
+}
+
+model Follow {
+  id        String   @id @default(cuid())
+  userId    String
+  hostId    String
+  createdAt DateTime @default(now())
+
+  user User @relation("CustomerFollows", fields: [userId], references: [id], onDelete: Cascade)
+  host User @relation("HostFollowers", fields: [hostId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, hostId])
+  @@index([userId])
+  @@index([hostId])
+}
+
+model LiveReminder {
+  id            String   @id @default(cuid())
+  userId        String
+  liveSessionId String
+  createdAt     DateTime @default(now())
+
+  user        User        @relation("CustomerLiveReminders", fields: [userId], references: [id], onDelete: Cascade)
+  liveSession LiveSession @relation(fields: [liveSessionId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, liveSessionId])
+  @@index([userId])
+  @@index([liveSessionId])
 }
 
 model Address {
@@ -92,6 +143,7 @@ model Product {
   capPrice     Int?
   durationSec  Int           @default(300)
   autoExtendSec Int          @default(15)
+  shippingFee  Int           @default(0)
   plannedAt    DateTime?
   estimate     String?
   status       ProductStatus @default(ACTIVE)
@@ -105,6 +157,7 @@ model Product {
 
   @@index([hostId])
   @@index([status])
+  @@index([hostId, status, createdAt])
 }
 
 model LiveSession {
@@ -123,6 +176,9 @@ model LiveSession {
   streamStatus           String            @default("未推流")
   currentProductId       String?
   activeAuctionProductId String?
+  hostLastSeenAt         DateTime?
+  hostDisconnectedAt     DateTime?
+  pausedAt               DateTime?
   createdAt              DateTime          @default(now())
   updatedAt              DateTime          @updatedAt
 
@@ -130,9 +186,28 @@ model LiveSession {
   products LiveProduct[]
   auctions Auction[]
   comments LiveComment[]
+  metricSnapshots LiveMetricSnapshot[]
+  reminders LiveReminder[]
 
   @@index([hostId])
   @@index([status])
+  @@index([status, scheduledAt])
+  @@index([hostId, status, scheduledAt])
+}
+
+model LiveMetricSnapshot {
+  id            String   @id @default(cuid())
+  liveSessionId String
+  sampledAt     DateTime
+  onlineCount   Int      @default(0)
+  bidderCount   Int      @default(0)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  liveSession LiveSession @relation(fields: [liveSessionId], references: [id], onDelete: Cascade)
+
+  @@unique([liveSessionId, sampledAt])
+  @@index([liveSessionId, sampledAt])
 }
 
 model LiveProduct {
@@ -175,6 +250,9 @@ model Auction {
   minIncrement    Int
   capPrice        Int?
   autoExtendSec   Int           @default(15)
+  autoExtendCount Int           @default(0)
+  maxAutoExtendCount Int        @default(10)
+  maxDurationSec  Int           @default(0)
   deposit         Int
   startTime       DateTime?
   endTime         DateTime?
@@ -193,6 +271,11 @@ model Auction {
   @@index([productId])
   @@index([liveSessionId])
   @@index([status])
+  @@index([status, createdAt])
+  @@index([status, endTime])
+  @@index([hostId, status, createdAt])
+  @@index([liveSessionId, status, createdAt])
+  @@index([productId, status])
 }
 
 model Bid {
@@ -208,6 +291,9 @@ model Bid {
   @@index([auctionId])
   @@index([userId])
   @@index([amount])
+  @@index([auctionId, amount])
+  @@index([auctionId, createdAt])
+  @@index([userId, createdAt])
 }
 
 model Order {
@@ -217,6 +303,7 @@ model Order {
   buyerId   String
   addressId String?
   amount    Int
+  shippingFee Int       @default(0)
   status    OrderStatus @default(PENDING_PAYMENT)
   shippingCompany String?
   trackingNo String?
@@ -232,4 +319,6 @@ model Order {
   @@index([buyerId])
   @@index([addressId])
   @@index([status])
+  @@index([buyerId, createdAt])
+  @@index([buyerId, status, createdAt])
 }

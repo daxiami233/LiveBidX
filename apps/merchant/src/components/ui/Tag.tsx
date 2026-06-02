@@ -16,6 +16,7 @@ const statusClass: Record<string, string> = {
   已完成: "success",
   已退款: "muted",
   直播中: "danger",
+  等待恢复: "warning",
   待开播: "info",
   已结束: "muted",
   正在拍卖: "danger",

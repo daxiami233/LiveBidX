@@ -4,6 +4,7 @@ import { env } from "../config/env.js";
 type TokenPayload = {
   userId: string;
   role: "CUSTOMER" | "HOST";
+  tokenVersion: number;
   exp: number;
 };
 

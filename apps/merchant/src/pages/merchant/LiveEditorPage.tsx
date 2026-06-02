@@ -1,6 +1,6 @@
 import { FormEvent, useMemo, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
-import { CalendarDays, PackagePlus, Radio, Save } from "lucide-react";
+import { CalendarDays, PackagePlus, Play, Radio, Save } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { Pagination } from "../../components/ui/Pagination";
 import { PageTitle } from "../../components/ui/PageTitle";
@@ -8,7 +8,7 @@ import { Tag } from "../../components/ui/Tag";
 import type { LiveForm, LiveSession, Notice, Product } from "../../types/merchant";
 import { money } from "../../utils/money";
 
-const tagOptions = ["水果", "海鲜", "冷链", "家居", "新品", "福利", "复购", "限时"];
+const tagOptions = ["水果生鲜", "海鲜水产", "休闲食品", "酒水饮料", "美妆个护", "家居日用", "数码家电", "珠宝饰品", "服饰鞋包"];
 const queuePageSize = 4;
 const addablePageSize = 5;
 
@@ -21,16 +21,30 @@ function fromDateTimeInputValue(value: string) {
   return value ? value.replace("T", " ") : "";
 }
 
+function minDateTimeInputValue() {
+  const now = new Date();
+  now.setSeconds(0, 0);
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
+
+function nowDateTimeInputValue() {
+  const now = new Date();
+  now.setSeconds(0, 0);
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
+
 type LiveEditorPageProps = {
   products: Product[];
   liveSessions: LiveSession[];
-  saveLive: (id: string | undefined, form: LiveForm, productIds?: string[]) => Promise<boolean>;
+  saveLive: (id: string | undefined, form: LiveForm, productIds?: string[]) => Promise<string | false>;
+  startLive: (liveId?: string, onStarted?: () => void) => boolean;
   addProductToLive: (productId: string, liveId?: string) => void;
   removeProductFromLive: (productId: string, liveId?: string) => void;
+  pendingAction?: string | null;
   onNotice: (text: string, tone?: Notice["tone"]) => void;
 };
 
-export function LiveEditorPage({ products, liveSessions, saveLive, addProductToLive, removeProductFromLive, onNotice }: LiveEditorPageProps) {
+export function LiveEditorPage({ products, liveSessions, saveLive, startLive, addProductToLive, removeProductFromLive, pendingAction, onNotice }: LiveEditorPageProps) {
   const navigate = useNavigate();
   const location = useLocation();
   const { id } = useParams();
@@ -40,6 +54,7 @@ export function LiveEditorPage({ products, liveSessions, saveLive, addProductToL
   const [queuePage, setQueuePage] = useState(1);
   const [addablePage, setAddablePage] = useState(1);
   const [addableCategory, setAddableCategory] = useState("全部分类");
+  const saving = pendingAction === (id ? `save-live:${id}` : "save-live:new");
   const selectedProductIds = id ? live?.productIds ?? [] : draftProductIds;
   const liveProducts = useMemo(
     () =>
@@ -67,7 +82,7 @@ export function LiveEditorPage({ products, liveSessions, saveLive, addProductToL
   const pagedAddableProducts = addableProducts.slice((addablePage - 1) * addablePageSize, addablePage * addablePageSize);
   const [form, setForm] = useState<LiveForm>({
     title: live?.title ?? "",
-    scheduledAt: live?.scheduledAt === "待设置" ? "" : live?.scheduledAt ?? "",
+    scheduledAt: live?.scheduledAt === "待设置" ? nowDateTimeInputValue() : live?.scheduledAt ?? nowDateTimeInputValue(),
     host: live?.host ?? "",
     roomId: live?.roomId ?? "",
     tags: live?.tags.join("，") ?? ""
@@ -88,11 +103,29 @@ export function LiveEditorPage({ products, liveSessions, saveLive, addProductToL
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!form.tags.split(/[，,]/).some((item) => item.trim())) {
+      onNotice("请至少选择一个直播标签", "warning");
+      return;
+    }
     if (live?.status === "直播中") {
       onNotice("直播中场次不能编辑基础信息，请先结束直播", "warning");
       return;
     }
     if (await saveLive(id, form, id ? undefined : draftProductIds)) navigate(backPath, { replace: true });
+  }
+
+  async function saveAndStart() {
+    if (!form.tags.split(/[，,]/).some((item) => item.trim())) {
+      onNotice("请至少选择一个直播标签", "warning");
+      return;
+    }
+    if (live?.status === "直播中") {
+      navigate("/live/console");
+      return;
+    }
+    const savedLiveId = await saveLive(id, form, id ? undefined : draftProductIds);
+    if (!savedLiveId) return;
+    startLive(savedLiveId, () => navigate("/live/console", { replace: true }));
   }
 
   return (
@@ -115,13 +148,14 @@ export function LiveEditorPage({ products, liveSessions, saveLive, addProductToL
           </div>
           <div className="form-grid two live-editor-form-grid">
             <label>
-              <b>直播标题</b>
+              <b>直播标题 <span className="required-mark">*</span></b>
               <input value={form.title} onChange={(event) => update("title", event.target.value)} placeholder="例如：夏日水果专场直播" />
             </label>
             <label>
-              <b>计划开播时间</b>
+              <b>计划开播时间 <span className="required-mark">*</span></b>
               <input
                 type="datetime-local"
+                min={minDateTimeInputValue()}
                 value={toDateTimeInputValue(form.scheduledAt)}
                 onChange={(event) => update("scheduledAt", fromDateTimeInputValue(event.target.value))}
               />
@@ -135,7 +169,7 @@ export function LiveEditorPage({ products, liveSessions, saveLive, addProductToL
               <span>{form.roomId || "保存后系统自动生成"}</span>
             </label>
             <div className="wide live-editor-field">
-              <b>直播标签</b>
+              <b>直播标签 <span className="required-mark">*</span></b>
               <div className="tag-picker">
                 {tagOptions.map((tag) => {
                   const selected = form.tags.split(/[，,]/).map((item) => item.trim()).includes(tag);
@@ -153,9 +187,13 @@ export function LiveEditorPage({ products, liveSessions, saveLive, addProductToL
             待开播场次可继续调整基础信息和拍品队列；开播后请进入控制台操作。
           </div>
           <div className="form-actions">
-            <Button type="submit" tone="primary">
+            <Button type="submit" tone="primary" disabled={saving}>
               <Save size={18} />
-              保存直播
+              {saving ? "保存中..." : "保存直播"}
+            </Button>
+            <Button type="button" disabled={Boolean(pendingAction)} onClick={saveAndStart}>
+              <Play size={18} />
+              保存并开始直播
             </Button>
             <Button onClick={() => navigate(backPath)}>取消</Button>
           </div>
@@ -188,7 +226,7 @@ export function LiveEditorPage({ products, liveSessions, saveLive, addProductToL
                     <Tag>{item.status}</Tag>
                     <button
                       type="button"
-                      disabled={!canManageProducts || live?.activeAuctionProductId === item.id}
+                      disabled={Boolean(pendingAction) || !canManageProducts || live?.activeAuctionProductId === item.id}
                       title={live?.activeAuctionProductId === item.id ? "正在拍卖的商品不能移除" : "从队列移除"}
                       onClick={() => {
                         if (!canManageProducts) {
@@ -203,7 +241,7 @@ export function LiveEditorPage({ products, liveSessions, saveLive, addProductToL
                         else setDraftProductIds((current) => current.filter((productId) => productId !== item.id));
                       }}
                     >
-                      移除
+                      {pendingAction === `remove-live-product:${id}:${item.id}` ? "移除中..." : "移除"}
                     </button>
                   </div>
                 </article>
@@ -233,7 +271,7 @@ export function LiveEditorPage({ products, liveSessions, saveLive, addProductToL
                   <span>{money(item.startPrice)} 起拍</span>
                 </div>
                 <button
-                  disabled={!canManageProducts}
+                  disabled={Boolean(pendingAction) || !canManageProducts}
                   onClick={() => {
                     if (!canManageProducts) {
                       onNotice("已结束直播不能添加拍品", "warning");
@@ -244,7 +282,7 @@ export function LiveEditorPage({ products, liveSessions, saveLive, addProductToL
                   }}
                   type="button"
                 >
-                  加入
+                  {pendingAction === `add-live-product:${id}:${item.id}` ? "加入中..." : "加入"}
                 </button>
               </article>
             ))}

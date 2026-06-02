@@ -147,6 +147,8 @@ describeDb("auction API", () => {
     expect(firstBid.body.auction.currentPrice).toBe(120);
     expect(new Date(firstBid.body.auction.endTime).getTime()).toBeGreaterThan(auction.endTime!.getTime());
 
+    await request(app).post(`/api/auctions/${auction.id}/bids`).set(auth(buyer.token)).send({ amount: 140 }).expect(429);
+
     const capped = await request(app).post(`/api/auctions/${auction.id}/bids`).set(auth(otherBuyer.token)).send({ amount: 500 }).expect(201);
     expect(capped.body.auction.status).toBe("ENDED");
     expect(capped.body.auction.currentPrice).toBe(160);
@@ -170,6 +172,37 @@ describeDb("auction API", () => {
     const response = await request(app).post(`/api/auctions/${auction.id}/bids`).set(auth(buyer.token)).send({ amount: 300 }).expect(400);
     expect(response.body.message).toContain("出价需不低于 150");
     await expect(prisma.bid.count({ where: { auctionId: auction.id } })).resolves.toBe(0);
+  });
+
+  it("settles cap price correctly under a 100-user concurrent bid burst", async () => {
+    const host = await createUser("HOST");
+    const bidders = await Promise.all(Array.from({ length: 100 }, (_, index) => createUser("CUSTOMER", `cap-burst-${index}@test.local`)));
+    const product = await createProduct(host.user.id, { startPrice: 100, minIncrement: 10, capPrice: 300 });
+    const auction = await createAuction(host.user.id, product.id, null, {
+      currentPrice: 100,
+      minIncrement: 10,
+      capPrice: 300
+    });
+
+    const responses = await Promise.all(
+      bidders.map((bidder, index) => request(app)
+        .post(`/api/auctions/${auction.id}/bids`)
+        .set(auth(bidder.token))
+        .set("x-device-id", `cap-burst-device-${index}`)
+        .send({ amount: index < 10 ? 110 + index * 10 : 300 + index * 10 }))
+    );
+
+    expect(responses.some((response) => response.status === 201)).toBe(true);
+    const finalAuction = await prisma.auction.findUnique({
+      where: { id: auction.id },
+      include: { bids: { orderBy: { createdAt: "asc" } }, order: true }
+    });
+
+    expect(finalAuction?.status).toBe("ENDED");
+    expect(finalAuction?.currentPrice).toBe(300);
+    expect(finalAuction?.order?.amount).toBe(300);
+    expect(finalAuction?.order?.buyerId).toBe(finalAuction?.highestBidderId);
+    await expect(prisma.order.count({ where: { auctionId: auction.id } })).resolves.toBe(1);
   });
 
   it("settles expired auctions on HTTP bid and detail fetch", async () => {
@@ -197,5 +230,36 @@ describeDb("auction API", () => {
     const response = await request(app).get(`/api/auctions/${expiredByGet.id}`).set(auth(host.token)).expect(200);
     expect(response.body.auction.status).toBe("ENDED");
     await expect(prisma.order.findUnique({ where: { auctionId: expiredByGet.id } })).resolves.toBeNull();
+  });
+
+  it("limits auction detail visibility and hides other buyers' order data", async () => {
+    const host = await createUser("HOST");
+    const buyer = await createUser("CUSTOMER");
+    const loser = await createUser("CUSTOMER");
+    const stranger = await createUser("CUSTOMER");
+    const product = await createProduct(host.user.id);
+    const ended = await createAuction(host.user.id, product.id, null, {
+      status: "ENDED",
+      highestBidderId: buyer.user.id,
+      currentPrice: 180
+    });
+    await prisma.bid.createMany({
+      data: [
+        { auctionId: ended.id, userId: buyer.user.id, amount: 180 },
+        { auctionId: ended.id, userId: loser.user.id, amount: 160 }
+      ]
+    });
+    await prisma.order.create({ data: { auctionId: ended.id, productId: product.id, buyerId: buyer.user.id, amount: 180 } });
+
+    const hostView = await request(app).get(`/api/auctions/${ended.id}`).set(auth(host.token)).expect(200);
+    expect(hostView.body.auction.order.buyerId).toBe(buyer.user.id);
+
+    const buyerView = await request(app).get(`/api/auctions/${ended.id}`).set(auth(buyer.token)).expect(200);
+    expect(buyerView.body.auction.order.buyerId).toBe(buyer.user.id);
+
+    const loserView = await request(app).get(`/api/auctions/${ended.id}`).set(auth(loser.token)).expect(200);
+    expect(loserView.body.auction.order).toBeUndefined();
+
+    await request(app).get(`/api/auctions/${ended.id}`).set(auth(stranger.token)).expect(404);
   });
 });

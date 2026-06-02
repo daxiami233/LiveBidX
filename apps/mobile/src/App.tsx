@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 import {
   Bell,
@@ -39,6 +39,13 @@ import {
   login,
   payMobileOrder,
   register,
+  remindLive,
+  resetPassword,
+  sendVerificationCode,
+  followHost,
+  fetchFollowingHosts,
+  unfollowHost,
+  unremindLive,
   setDefaultAddress as setDefaultAddressApi,
   updateAddress,
   updateMobileOrderAddress,
@@ -49,11 +56,13 @@ import {
   type MobileLiveRoom,
   type MobileOrder,
   type MobileProduct,
-  type RankingRow
+  type RankingRow,
+  resolveImageUrl
 } from "./api/client";
 import { createMobileSocket } from "./api/realtime";
 
 type Panel = "detail" | "ranking" | "queue" | "bid" | "success" | "lost" | null;
+type LiveHallScrollState = { selectedTab: string; scrollY: number; savedAt: number };
 type RouteState = { from?: string };
 type LiveComment = { id: string; user: string; text: string };
 type SocketInstance = ReturnType<typeof createMobileSocket>;
@@ -68,6 +77,7 @@ type RealtimeAuction = {
   status: "PENDING" | "RUNNING" | "ENDED" | "CANCELLED";
   highestBidderId?: string | null;
   highestBidder?: { id: string; nickname: string } | null;
+  startPrice?: number;
   product?: {
     id: string;
     title: string;
@@ -83,13 +93,70 @@ type RealtimeAuction = {
   order?: { id: string } | null;
 };
 type LiveAuctionPayload = { auction: RealtimeAuction };
-type LiveSessionStatePayload = { live?: { id: string; status: "SCHEDULED" | "LIVE" | "ENDED" } };
+type LiveSessionStatePayload = { live?: { id: string; status: "SCHEDULED" | "LIVE" | "PAUSED" | "ENDED" } };
 type LiveEndedPayload = { liveSessionId: string };
 type ChatPayload = { message: { id: string; nickname: string; content: string } };
 type ChatHistoryPayload = { messages: Array<{ id: string; nickname: string; content: string }> };
 type ViewerCountPayload = { auctionId?: string; liveSessionId?: string; viewerCount: number };
+type FollowingHostItem = {
+  host: { id: string; nickname: string; email: string; createdAt: string };
+  createdAt: string;
+  live: MobileLiveRoom | null;
+};
+type LiveRoomCacheEntry = {
+  room: MobileLiveRoom;
+  queue: MobileProduct[];
+  ranking: RankingRow[];
+  auctionId: string | null;
+};
 const MOBILE_AUTH_TOKEN_KEY = "livebidx.mobile.auth.token";
 const MOBILE_AUTH_USER_KEY = "livebidx.mobile.auth.user";
+const MOBILE_LIVE_HALL_SCROLL_KEY = "livebidx.mobile.liveHall.scroll";
+
+const mobilePageCache = {
+  hall: new Map<string, { rooms: MobileLiveRoom[]; featuredTags: string[]; followIds: string[] }>(),
+  mine: null as null | { orders: MobileOrder[]; bidItems: BidHistoryItem[]; addresses: Address[]; followingHosts: FollowingHostItem[] },
+  orders: null as MobileOrder[] | null,
+  orderDetails: new Map<string, MobileOrder>(),
+  bidHistory: null as BidHistoryItem[] | null,
+  addresses: null as Address[] | null,
+  following: null as FollowingHostItem[] | null,
+  liveRooms: new Map<string, LiveRoomCacheEntry>()
+};
+
+const liveHallTags = ["全部", "水果生鲜", "海鲜水产", "休闲食品", "酒水饮料", "美妆个护", "家居日用", "数码家电", "珠宝饰品", "服饰鞋包"];
+
+function cacheOrders(orders: MobileOrder[]) {
+  mobilePageCache.orders = orders;
+  for (const order of orders) {
+    mobilePageCache.orderDetails.set(order.id, order);
+  }
+  if (mobilePageCache.mine) {
+    mobilePageCache.mine = { ...mobilePageCache.mine, orders };
+  }
+}
+
+function cacheOrder(order: MobileOrder) {
+  mobilePageCache.orderDetails.set(order.id, order);
+  if (mobilePageCache.orders) {
+    mobilePageCache.orders = mobilePageCache.orders.some((item) => item.id === order.id)
+      ? mobilePageCache.orders.map((item) => item.id === order.id ? order : item)
+      : [order, ...mobilePageCache.orders];
+  }
+  if (mobilePageCache.mine) {
+    const orders = mobilePageCache.mine.orders.some((item) => item.id === order.id)
+      ? mobilePageCache.mine.orders.map((item) => item.id === order.id ? order : item)
+      : [order, ...mobilePageCache.mine.orders];
+    mobilePageCache.mine = { ...mobilePageCache.mine, orders };
+  }
+}
+
+function cacheAddresses(addresses: Address[]) {
+  mobilePageCache.addresses = addresses;
+  if (mobilePageCache.mine) {
+    mobilePageCache.mine = { ...mobilePageCache.mine, addresses };
+  }
+}
 
 const tabs = [
   { to: "/mobile/live-hall", label: "直播", icon: Radio },
@@ -101,12 +168,48 @@ function money(value: number) {
 }
 
 function countdownText(endTime?: string | null) {
-  if (!endTime) return "竞拍中";
-  const remaining = Math.max(0, new Date(endTime).getTime() - Date.now());
+  if (!endTime) return "等待开拍";
+  const end = new Date(endTime).getTime();
+  if (!Number.isFinite(end)) return "等待开拍";
+  const remaining = Math.max(0, end - Date.now());
   const totalSeconds = Math.floor(remaining / 1000);
+  const hours = String(Math.floor(totalSeconds / 3600)).padStart(2, "0");
   const minutes = String(Math.floor(totalSeconds / 60)).padStart(2, "0");
   const seconds = String(totalSeconds % 60).padStart(2, "0");
-  return `00:${minutes}:${seconds}`;
+  return `${hours}:${minutes}:${seconds}`;
+}
+
+function withLiveCountdown(product: MobileProduct): MobileProduct {
+  if (product.auctionStatus !== "RUNNING" || !product.auctionEndTime) return product;
+  return { ...product, countdown: countdownText(product.auctionEndTime) };
+}
+
+function productFromAuction(auction: RealtimeAuction, fallback?: MobileProduct | null): MobileProduct {
+  const base = fallback ?? null;
+  const imageUrl = auction.product?.imageUrl ?? base?.imageUrl;
+  const name = auction.product?.title ?? base?.name ?? "当前拍品";
+  const description = auction.product?.description ?? base?.description;
+  const startPrice = auction.product?.startPrice ?? auction.startPrice ?? auction.currentPrice;
+  const increment = auction.minIncrement;
+  const capPrice = auction.capPrice ?? auction.currentPrice + increment;
+
+  return {
+    id: auction.product?.id ?? auction.productId,
+    name,
+    lotNo: base?.lotNo ?? `Lot.${auction.productId.slice(-8)}`,
+    imageUrl,
+    description,
+    imageTone: base?.imageTone ?? toneFromId(auction.productId),
+    startPrice,
+    currentPrice: auction.currentPrice,
+    nextPrice: auction.currentPrice + increment,
+    increment,
+    capPrice,
+    countdown: countdownText(auction.endTime),
+    auctionEndTime: auction.status === "RUNNING" ? auction.endTime ?? null : null,
+    auctionStatus: auction.status,
+    leader: auction.highestBidder?.nickname ?? "-"
+  };
 }
 
 function toneFromId(id: string) {
@@ -115,21 +218,23 @@ function toneFromId(id: string) {
 }
 
 function mergeAuctionIntoRoom(room: MobileLiveRoom, auction: RealtimeAuction, viewerCount?: number): MobileLiveRoom {
-  const product = room.currentProduct?.id === auction.productId
+    const product = room.currentProduct?.id === auction.productId
     ? room.currentProduct
     : {
         id: auction.product?.id ?? auction.productId,
         name: auction.product?.title ?? room.currentProduct?.name ?? "当前拍品",
         lotNo: `Lot.${auction.productId.slice(-8)}`,
-        imageUrl: auction.product?.imageUrl ?? undefined,
+        imageUrl: auction.product?.imageUrl ?? room.currentProduct?.imageUrl,
         description: auction.product?.description ?? undefined,
         imageTone: toneFromId(auction.productId),
-        startPrice: auction.product?.startPrice ?? auction.currentPrice,
+        startPrice: auction.product?.startPrice ?? auction.startPrice ?? auction.currentPrice,
         currentPrice: auction.currentPrice,
         nextPrice: auction.currentPrice + auction.minIncrement,
         increment: auction.minIncrement,
         capPrice: auction.capPrice ?? auction.currentPrice + auction.minIncrement,
         countdown: countdownText(auction.endTime),
+        auctionEndTime: auction.status === "RUNNING" ? auction.endTime ?? null : null,
+        auctionStatus: auction.status,
         leader: auction.highestBidder?.nickname ?? "-"
       };
 
@@ -143,6 +248,8 @@ function mergeAuctionIntoRoom(room: MobileLiveRoom, auction: RealtimeAuction, vi
       increment: auction.minIncrement,
       capPrice: auction.capPrice ?? product.capPrice,
       countdown: countdownText(auction.endTime),
+      auctionEndTime: auction.status === "RUNNING" ? auction.endTime ?? null : null,
+      auctionStatus: auction.status,
       leader: auction.highestBidder?.nickname ?? "-"
     },
     auctionId: auction.id
@@ -173,6 +280,30 @@ function routeSource(location: ReturnType<typeof useLocation>) {
   return `${location.pathname}${location.search}`;
 }
 
+function readLiveHallScrollState() {
+  const saved = sessionStorage.getItem(MOBILE_LIVE_HALL_SCROLL_KEY);
+  if (!saved) return null;
+  try {
+    const parsed = JSON.parse(saved) as LiveHallScrollState;
+    if (!parsed || Date.now() - parsed.savedAt > 10 * 60 * 1000) {
+      sessionStorage.removeItem(MOBILE_LIVE_HALL_SCROLL_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    sessionStorage.removeItem(MOBILE_LIVE_HALL_SCROLL_KEY);
+    return null;
+  }
+}
+
+function saveLiveHallScrollState(selectedTab: string) {
+  sessionStorage.setItem(MOBILE_LIVE_HALL_SCROLL_KEY, JSON.stringify({
+    selectedTab,
+    scrollY: Math.max(window.scrollY, document.documentElement.scrollTop, document.body.scrollTop, 0),
+    savedAt: Date.now()
+  }));
+}
+
 function getSavedMobileUser() {
   const saved = localStorage.getItem(MOBILE_AUTH_USER_KEY);
   if (!saved) return null;
@@ -188,11 +319,25 @@ function getMobileToken() {
   return localStorage.getItem(MOBILE_AUTH_TOKEN_KEY) ?? "";
 }
 
+function isDisplayableImageUrl(imageUrl?: string) {
+  const value = imageUrl?.trim();
+  if (!value || value.startsWith("blob:") || value.startsWith("data:")) return false;
+  return true;
+}
+
 function ProductArt({ tone, label, imageUrl }: { tone: string; label?: string; imageUrl?: string }) {
-  if (imageUrl) {
+  const [failed, setFailed] = useState(false);
+  const displayable = isDisplayableImageUrl(imageUrl) && !failed;
+  const resolvedImageUrl = resolveImageUrl(imageUrl ?? "");
+
+  useEffect(() => {
+    setFailed(false);
+  }, [imageUrl]);
+
+  if (displayable) {
     return (
       <div className={`product-art tone-${tone}`}>
-        <img src={imageUrl} alt={label ?? "商品图片"} />
+        <img src={resolvedImageUrl} alt={label ?? "商品图片"} onError={() => setFailed(true)} />
       </div>
     );
   }
@@ -227,25 +372,77 @@ function MobileTabLayout({ children }: { children: React.ReactNode }) {
 
 function LiveHallPage() {
   const location = useLocation();
-  const [rooms, setRooms] = useState<MobileLiveRoom[]>([]);
-  const [loading, setLoading] = useState(true);
+  const restoreScrollRef = useRef<LiveHallScrollState | null>(readLiveHallScrollState());
+  const [selectedTab, setSelectedTab] = useState<"关注" | "全部" | string>(restoreScrollRef.current?.selectedTab ?? "全部");
+  const liveQuery = useMemo(() => selectedTab === "关注" ? { tab: "关注" } : selectedTab === "全部" ? { tab: "全部" } : { tab: "全部", tag: selectedTab }, [selectedTab]);
+  const hallCacheKey = JSON.stringify(liveQuery);
+  const cachedHall = mobilePageCache.hall.get(hallCacheKey);
+  const [rooms, setRooms] = useState<MobileLiveRoom[]>(() => cachedHall?.rooms ?? []);
+  const [followIds, setFollowIds] = useState<string[]>(() => cachedHall?.followIds ?? []);
+  const [loading, setLoading] = useState(!cachedHall);
   const [remindedRooms, setRemindedRooms] = useState<string[]>([]);
+  const [hallNotice, setHallNotice] = useState<string | null>(null);
   const liveNow = rooms.filter((room) => room.status === "live");
   const upcoming = rooms.filter((room) => room.status === "upcoming");
 
+  const refreshHall = useCallback(() => {
+    return fetchMobileLiveRooms(getMobileToken(), liveQuery)
+      .then((liveResponse) => {
+        const nextFollowIds = liveResponse.rooms.filter((room) => room.isFollowed).map((room) => room.hostId);
+        const nextReminderIds = liveResponse.rooms.filter((room) => room.isReminded).map((room) => room.id);
+        mobilePageCache.hall.set(hallCacheKey, {
+          rooms: liveResponse.rooms,
+          featuredTags: liveResponse.featuredTags ?? [],
+          followIds: nextFollowIds
+        });
+        setRooms(liveResponse.rooms);
+        setFollowIds(nextFollowIds);
+        setRemindedRooms(nextReminderIds);
+      });
+  }, [hallCacheKey, liveQuery]);
+
   useEffect(() => {
-    fetchMobileLiveRooms(getMobileToken())
-      .then(({ rooms }) => setRooms(rooms))
+    const cached = mobilePageCache.hall.get(hallCacheKey);
+    if (cached) {
+      setRooms(cached.rooms);
+      setFollowIds(cached.followIds);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+
+    refreshHall()
       .catch(() => setRooms([]))
       .finally(() => setLoading(false));
-  }, []);
+  }, [hallCacheKey, refreshHall]);
+
+  useEffect(() => {
+    if (loading || !restoreScrollRef.current) return;
+    const restoreState = restoreScrollRef.current;
+    restoreScrollRef.current = null;
+    sessionStorage.removeItem(MOBILE_LIVE_HALL_SCROLL_KEY);
+
+    const frameId = window.requestAnimationFrame(() => {
+      window.scrollTo({ top: restoreState.scrollY, behavior: "auto" });
+    });
+    return () => window.cancelAnimationFrame(frameId);
+  }, [loading, rooms.length, upcoming.length, liveNow.length]);
 
   useEffect(() => {
     const socket = createMobileSocket(getMobileToken());
     socket.on("live_auctions", () => {
-      fetchMobileLiveRooms(getMobileToken())
-        .then(({ rooms }) => setRooms(rooms))
-        .catch(() => undefined);
+      refreshHall().catch(() => undefined);
+    });
+    socket.on("live_session_state", ({ live }: LiveSessionStatePayload) => {
+      if (!live?.id) return;
+      if (live.status === "ENDED") {
+        setRooms((current) => current.filter((room) => room.id !== live.id));
+      }
+      refreshHall().catch(() => undefined);
+    });
+    socket.on("live_ended", ({ liveSessionId }: LiveEndedPayload) => {
+      setRooms((current) => current.filter((room) => room.id !== liveSessionId));
+      refreshHall().catch(() => undefined);
     });
     socket.on("viewer_count_update", ({ liveSessionId, viewerCount }: ViewerCountPayload) => {
       if (!liveSessionId) return;
@@ -258,7 +455,63 @@ function LiveHallPage() {
       socket.emit("leave_lobby");
       socket.disconnect();
     };
-  }, []);
+  }, [refreshHall]);
+
+  async function toggleFollow(room: MobileLiveRoom) {
+    const token = getMobileToken();
+    try {
+      if (followIds.includes(room.hostId)) {
+        await unfollowHost(room.hostId, token);
+        setFollowIds((current) => {
+          const next = current.filter((id) => id !== room.hostId);
+          const cached = mobilePageCache.hall.get(hallCacheKey);
+          if (cached) mobilePageCache.hall.set(hallCacheKey, { ...cached, followIds: next });
+          return next;
+        });
+        setRooms((current) => {
+          const next = current.map((item) => item.hostId === room.hostId ? { ...item, isFollowed: false } : item);
+          const cached = mobilePageCache.hall.get(hallCacheKey);
+          if (cached) mobilePageCache.hall.set(hallCacheKey, { ...cached, rooms: next });
+          return next;
+        });
+      } else {
+        await followHost(room.hostId, token);
+        setFollowIds((current) => {
+          const next = current.includes(room.hostId) ? current : [...current, room.hostId];
+          const cached = mobilePageCache.hall.get(hallCacheKey);
+          if (cached) mobilePageCache.hall.set(hallCacheKey, { ...cached, followIds: next });
+          return next;
+        });
+        setRooms((current) => {
+          const next = current.map((item) => item.hostId === room.hostId ? { ...item, isFollowed: true } : item);
+          const cached = mobilePageCache.hall.get(hallCacheKey);
+          if (cached) mobilePageCache.hall.set(hallCacheKey, { ...cached, rooms: next });
+          return next;
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  async function toggleReminder(room: MobileLiveRoom) {
+    const token = getMobileToken();
+    const reminded = remindedRooms.includes(room.id) || Boolean(room.isReminded);
+    try {
+      if (reminded) {
+        await unremindLive(room.id, token);
+        setRemindedRooms((current) => current.filter((id) => id !== room.id));
+        setRooms((current) => current.map((item) => item.id === room.id ? { ...item, isReminded: false } : item));
+      } else {
+        await remindLive(room.id, token);
+        setRemindedRooms((current) => current.includes(room.id) ? current : [...current, room.id]);
+        setRooms((current) => current.map((item) => item.id === room.id ? { ...item, isReminded: true } : item));
+      }
+    } catch (error) {
+      setHallNotice(error instanceof Error ? error.message : "提醒设置失败");
+      window.setTimeout(() => setHallNotice(null), 1600);
+    }
+  }
 
   return (
     <MobileTabLayout>
@@ -267,24 +520,55 @@ function LiveHallPage() {
         <h1>直播大厅</h1>
         <span>发现正在热拍的珠宝好物</span>
       </header>
+      {hallNotice && <div className="mobile-toast">{hallNotice}</div>}
+
+      <section className="hall-tabs">
+        {(["关注", ...liveHallTags] as const).map((tab) => (
+          <button
+            key={tab}
+            type="button"
+            className={selectedTab === tab ? "active" : ""}
+            onClick={() => setSelectedTab(tab)}
+          >
+            {tab}
+          </button>
+        ))}
+      </section>
 
       <section className="section-block">
         <div className="section-heading">
-          <h2>正在直播</h2>
+          <h2>{selectedTab === "关注" ? "关注的直播" : selectedTab === "全部" ? "正在直播" : `#${selectedTab}`}</h2>
           <span>{liveNow.length} 场开拍</span>
         </div>
         <div className="live-card-list">
-          {loading && <div className="empty-block table-empty">正在加载直播间...</div>}
+          {loading && liveNow.length === 0 && <div className="empty-block table-empty">正在加载直播间...</div>}
           {!loading && liveNow.length === 0 && <div className="empty-block table-empty">暂无正在直播的场次</div>}
           {liveNow.map((room) => (
-            <Link className="live-card" key={room.id} to={`/mobile/live/${room.id}`} state={{ from: routeSource(location) }}>
+            <Link className="live-card" key={room.id} to={`/mobile/live/${room.id}`} state={{ from: routeSource(location) }} onClick={() => saveLiveHallScrollState(selectedTab)}>
               <div className={`live-cover cover-${room.coverTone}`}>
-                <span className="live-badge">直播中</span>
+                <span className="live-badge">{room.liveState === "PAUSED" ? "等待恢复" : "直播中"}</span>
                 {room.currentProduct ? <ProductArt tone={room.currentProduct.imageTone} imageUrl={room.currentProduct.imageUrl} label={room.currentProduct.name} /> : <div className="empty-product-art">无</div>}
               </div>
               <div className="live-card-body">
-                <h3>{room.title}</h3>
-                <p>{room.merchant}</p>
+                <div className="live-card-heading">
+                  <h3>{room.title}</h3>
+                  {!followIds.includes(room.hostId) ? (
+                    <button
+                      type="button"
+                      className="follow-inline-button"
+                      onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        void toggleFollow(room);
+                      }}
+                    >
+                      关注
+                    </button>
+                  ) : (
+                    <span className="follow-inline-state">已关注</span>
+                  )}
+                </div>
+                <p>{room.merchant}{room.isFollowed ? " · 已关注" : ""}</p>
                 <div className="live-meta">
                   <span>
                     <Heart size={14} />
@@ -296,6 +580,9 @@ function LiveHallPage() {
                   </span>
                 </div>
                 <strong>{room.currentProduct?.name ?? "暂无当前拍品"}</strong>
+                <div className="room-tags">
+                  {(room.tags ?? []).slice(0, 3).map((tag) => <span key={tag}>{tag}</span>)}
+                </div>
               </div>
             </Link>
           ))}
@@ -307,12 +594,12 @@ function LiveHallPage() {
           <h2>热门直播间</h2>
           <span>高互动</span>
         </div>
-        <div className="hot-room">
+          <div className="hot-room">
           <div>
             <strong>{liveNow[0]?.title ?? "暂无热门直播间"}</strong>
             <p>{liveNow[0] ? liveNow[0].currentProduct ? `本场已拍 ${liveNow[0].soldCount} 件，当前最高价 ${money(liveNow[0].currentProduct.currentPrice)}` : `本场已拍 ${liveNow[0].soldCount} 件，暂无当前拍品` : "开播后将在这里展示热门场次"}</p>
           </div>
-          {liveNow[0] && <Link to={`/mobile/live/${liveNow[0].id}`} state={{ from: routeSource(location) }}>进入</Link>}
+          {liveNow[0] && <Link to={`/mobile/live/${liveNow[0].id}`} state={{ from: routeSource(location) }} onClick={() => saveLiveHallScrollState(selectedTab)}>进入</Link>}
         </div>
       </section>
 
@@ -329,9 +616,9 @@ function LiveHallPage() {
               <h3>{room.title}</h3>
               <p>{room.startsAt} · {room.currentProduct?.name ?? "暂无拍品"}</p>
             </div>
-            <button type="button" onClick={() => setRemindedRooms((current) => current.includes(room.id) ? current : [...current, room.id])}>
+            <button type="button" onClick={() => void toggleReminder(room)}>
               <Bell size={16} />
-              {remindedRooms.includes(room.id) ? "已提醒" : "提醒"}
+              {remindedRooms.includes(room.id) || room.isReminded ? "取消提醒" : "提醒"}
             </button>
           </article>
         ))}
@@ -342,29 +629,54 @@ function LiveHallPage() {
 
 function MinePage({ user }: { user: AuthUser | null }) {
   const location = useLocation();
-  const [orders, setOrders] = useState<MobileOrder[]>([]);
-  const [bidItems, setBidItems] = useState<BidHistoryItem[]>([]);
-  const [addresses, setAddresses] = useState<Address[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [orders, setOrders] = useState<MobileOrder[]>(() => mobilePageCache.mine?.orders ?? mobilePageCache.orders ?? []);
+  const [bidItems, setBidItems] = useState<BidHistoryItem[]>(() => mobilePageCache.mine?.bidItems ?? mobilePageCache.bidHistory ?? []);
+  const [addresses, setAddresses] = useState<Address[]>(() => mobilePageCache.mine?.addresses ?? mobilePageCache.addresses ?? []);
+  const [followingHosts, setFollowingHosts] = useState<FollowingHostItem[]>(() => mobilePageCache.mine?.followingHosts ?? mobilePageCache.following ?? []);
+  const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     let alive = true;
-    setLoading(true);
+    const hasAnyCache = Boolean(mobilePageCache.mine || mobilePageCache.orders || mobilePageCache.bidHistory || mobilePageCache.addresses || mobilePageCache.following);
+    setLoading(!hasAnyCache);
 
-    Promise.allSettled([
-      fetchMobileOrders(getMobileToken()),
-      fetchBidHistory(getMobileToken()),
-      fetchAddresses(getMobileToken())
-    ])
-      .then(([ordersResult, bidHistoryResult, addressesResult]) => {
+    fetchMobileOrders(getMobileToken())
+      .then(({ orders }) => {
         if (!alive) return;
-        setOrders(ordersResult.status === "fulfilled" ? ordersResult.value.orders : []);
-        setBidItems(bidHistoryResult.status === "fulfilled" ? bidHistoryResult.value.items : []);
-        setAddresses(addressesResult.status === "fulfilled" ? addressesResult.value.addresses : []);
+        cacheOrders(orders);
+        setOrders(orders);
+        setLoading(false);
       })
-      .finally(() => {
+      .catch(() => {
         if (alive) setLoading(false);
       });
+
+    window.setTimeout(() => {
+      if (!alive) return;
+      Promise.allSettled([
+        fetchBidHistory(getMobileToken()),
+        fetchAddresses(getMobileToken()),
+        fetchFollowingHosts(getMobileToken())
+      ]).then(([bidHistoryResult, addressesResult, followsResult]) => {
+        if (!alive) return;
+        const nextBidItems = bidHistoryResult.status === "fulfilled" ? bidHistoryResult.value.items : mobilePageCache.bidHistory ?? [];
+        const nextAddresses = addressesResult.status === "fulfilled" ? addressesResult.value.addresses : mobilePageCache.addresses ?? [];
+        const nextFollowingHosts = followsResult.status === "fulfilled" ? followsResult.value.follows : mobilePageCache.following ?? [];
+
+        mobilePageCache.bidHistory = nextBidItems;
+        cacheAddresses(nextAddresses);
+        mobilePageCache.following = nextFollowingHosts;
+        mobilePageCache.mine = {
+          orders: mobilePageCache.orders ?? [],
+          bidItems: nextBidItems,
+          addresses: nextAddresses,
+          followingHosts: nextFollowingHosts
+        };
+        setBidItems(nextBidItems);
+        setAddresses(nextAddresses);
+        setFollowingHosts(nextFollowingHosts);
+      });
+    }, 0);
 
     return () => {
       alive = false;
@@ -382,6 +694,7 @@ function MinePage({ user }: { user: AuthUser | null }) {
   const entries = [
     { to: "/mobile/orders?tab=待支付", icon: PackageCheck, label: "我的订单", value: loading ? "加载中" : `待支付 ${pendingPaymentCount} 笔` },
     { to: "/mobile/bid-history?tab=竞拍中", icon: Gavel, label: "我的竞拍记录", value: loading ? "加载中" : `竞拍中 ${runningBidCount} 条` },
+    { to: "/mobile/following", icon: Heart, label: "关注主播", value: loading ? "加载中" : `${followingHosts.length} 位主播` },
     { to: "/mobile/addresses", icon: MapPin, label: "收货地址", value: loading ? "加载中" : `${addresses.length} 个地址` },
     { to: "/mobile/settings", icon: Settings, label: "客服 / 设置", value: profileStatus }
   ];
@@ -419,7 +732,7 @@ function MinePage({ user }: { user: AuthUser | null }) {
               <Icon size={20} />
               <span>{entry.label}</span>
               <em>{entry.value}</em>
-              <ChevronRight size={18} />
+              <ChevronRight size={18} className="mine-arrow" />
             </Link>
           );
         })}
@@ -434,23 +747,30 @@ function LiveRoomPage() {
   const location = useLocation();
   const source = (location.state as RouteState | null)?.from ?? "/mobile/live-hall";
   const currentUserId = getSavedMobileUser()?.id;
-  const [room, setRoom] = useState<MobileLiveRoom | null>(null);
-  const [queue, setQueue] = useState<MobileProduct[]>([]);
-  const [ranking, setRanking] = useState<RankingRow[]>([]);
+  const cachedLiveRoom = liveId ? mobilePageCache.liveRooms.get(liveId) : undefined;
+  const [room, setRoom] = useState<MobileLiveRoom | null>(() => cachedLiveRoom?.room ?? null);
+  const [queue, setQueue] = useState<MobileProduct[]>(() => cachedLiveRoom?.queue ?? []);
+  const [ranking, setRanking] = useState<RankingRow[]>(() => cachedLiveRoom?.ranking ?? []);
   const [panel, setPanel] = useState<Panel>(null);
   const [expandedProduct, setExpandedProduct] = useState(false);
   const [commentSent, setCommentSent] = useState(false);
+  const [commentSubmitting, setCommentSubmitting] = useState(false);
   const [commentText, setCommentText] = useState("");
   const [comments, setComments] = useState<LiveComment[]>([]);
-  const [auctionId, setAuctionId] = useState<string | null>(null);
+  const [auctionId, setAuctionId] = useState<string | null>(() => cachedLiveRoom?.auctionId ?? null);
   const [roomTip, setRoomTip] = useState<string | null>(null);
+  const [followed, setFollowed] = useState(false);
   const [liveEnded, setLiveEnded] = useState(false);
+  const [connected, setConnected] = useState(false);
+  const [pausedNoticeDismissed, setPausedNoticeDismissed] = useState(false);
+  const [nowTick, setNowTick] = useState(Date.now());
+  const [endedAuctionProduct, setEndedAuctionProduct] = useState<MobileProduct | null>(null);
   const commentsRef = useRef<HTMLDivElement | null>(null);
-  const scrollIdleTimer = useRef<number | null>(null);
   const liveEndedTimer = useRef<number | null>(null);
   const socketRef = useRef<SocketInstance | null>(null);
   const auctionIdRef = useRef<string | null>(null);
-  const product = room?.currentProduct;
+  const product = useMemo(() => room?.currentProduct ? withLiveCountdown(room.currentProduct) : null, [room?.currentProduct, nowTick]);
+  const isAuctionRunning = Boolean(product?.auctionStatus === "RUNNING" && auctionId);
   const previewProducts = useMemo<PreviewProductItem[]>(() => {
     if (!product) {
       return [
@@ -487,6 +807,7 @@ function LiveRoomPage() {
   const showLiveEndedDialog = () => {
     setPanel(null);
     setRoomTip(null);
+    setEndedAuctionProduct(null);
     setLiveEnded(true);
     if (liveEndedTimer.current) window.clearTimeout(liveEndedTimer.current);
     liveEndedTimer.current = window.setTimeout(exitLiveRoom, 2600);
@@ -497,18 +818,35 @@ function LiveRoomPage() {
   }, [auctionId]);
 
   useEffect(() => {
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
     if (!liveId) return;
+    const cached = mobilePageCache.liveRooms.get(liveId);
+    if (cached) {
+      setRoom(cached.room);
+      setQueue(cached.queue);
+      setRanking(cached.ranking);
+      setAuctionId(cached.auctionId);
+      setFollowed(Boolean(cached.room.isFollowed));
+    }
     setLiveEnded(false);
+    setPausedNoticeDismissed(false);
     if (liveEndedTimer.current) {
       window.clearTimeout(liveEndedTimer.current);
       liveEndedTimer.current = null;
     }
     fetchMobileLiveRoom(liveId, getMobileToken())
       .then(({ room, queue, ranking, auction }) => {
+        const nextAuctionId = auction?.id ?? room.auctionId ?? null;
+        mobilePageCache.liveRooms.set(liveId, { room, queue, ranking, auctionId: nextAuctionId });
         setRoom(room);
         setQueue(queue);
         setRanking(ranking);
-        setAuctionId(auction?.id ?? room.auctionId ?? null);
+        setAuctionId(nextAuctionId);
+        setFollowed(Boolean(room?.isFollowed));
       })
       .catch(() => {
         setRoom(null);
@@ -518,6 +856,16 @@ function LiveRoomPage() {
   }, [liveId]);
 
   useEffect(() => {
+    setFollowed(Boolean(room?.isFollowed));
+  }, [room?.isFollowed]);
+
+  useEffect(() => {
+    if (room?.liveState === "LIVE") {
+      setPausedNoticeDismissed(false);
+    }
+  }, [room?.liveState]);
+
+  useEffect(() => {
     if (!liveId) return;
     const socket = createMobileSocket(getMobileToken());
     socketRef.current = socket;
@@ -525,17 +873,30 @@ function LiveRoomPage() {
     const refreshRoom = () => {
       fetchMobileLiveRoom(liveId, getMobileToken())
         .then(({ room, queue, ranking, auction }) => {
+          const nextAuctionId = auction?.id ?? room.auctionId ?? null;
+          mobilePageCache.liveRooms.set(liveId, { room, queue, ranking, auctionId: nextAuctionId });
           setRoom(room);
           setQueue(queue);
           setRanking(ranking);
-          setAuctionId(auction?.id ?? room.auctionId ?? null);
+          setAuctionId(nextAuctionId);
         })
         .catch(() => undefined);
     };
 
     socket.on("connect", () => {
+      setConnected(true);
+      setRoomTip(null);
       socket.emit("join_live_session", { liveSessionId: liveId }, () => undefined);
       if (auctionIdRef.current) socket.emit("join_auction", { auctionId: auctionIdRef.current }, () => undefined);
+    });
+    socket.on("disconnect", () => {
+      setConnected(false);
+    });
+    socket.io.on("reconnect_attempt", () => {
+      setConnected(false);
+    });
+    socket.io.on("reconnect", () => {
+      setConnected(true);
     });
     socket.on("live_session_state", ({ live }: LiveSessionStatePayload) => {
       if (live?.status === "ENDED") {
@@ -549,25 +910,49 @@ function LiveRoomPage() {
     });
     socket.on("auction_state", ({ auction }: LiveAuctionPayload) => {
       setAuctionId(auction.id);
-      setRoom((current) => current ? mergeAuctionIntoRoom(current, auction) : current);
-      setRanking(rankingFromAuction(auction));
+      const nextRanking = rankingFromAuction(auction);
+      setRoom((current) => {
+        if (!current) return current;
+        const nextRoom = mergeAuctionIntoRoom(current, auction);
+        mobilePageCache.liveRooms.set(liveId, { room: nextRoom, queue, ranking: nextRanking, auctionId: auction.id });
+        return nextRoom;
+      });
+      setRanking(nextRanking);
     });
     socket.on("auction_extended", ({ auction }: LiveAuctionPayload) => {
-      setRoom((current) => current ? mergeAuctionIntoRoom(current, auction) : current);
+      setRoom((current) => {
+        if (!current) return current;
+        const nextRoom = mergeAuctionIntoRoom(current, auction);
+        mobilePageCache.liveRooms.set(liveId, { room: nextRoom, queue, ranking, auctionId: auction.id });
+        return nextRoom;
+      });
     });
     socket.on("bid_update", ({ auction }: LiveAuctionPayload) => {
       setAuctionId(auction.id);
-      setRoom((current) => current ? mergeAuctionIntoRoom(current, auction) : current);
-      setRanking(rankingFromAuction(auction));
+      const nextRanking = rankingFromAuction(auction);
+      setRoom((current) => {
+        if (!current) return current;
+        const nextRoom = mergeAuctionIntoRoom(current, auction);
+        mobilePageCache.liveRooms.set(liveId, { room: nextRoom, queue, ranking: nextRanking, auctionId: auction.id });
+        return nextRoom;
+      });
+      setRanking(nextRanking);
     });
     socket.on("auction_ended", ({ auction }: LiveAuctionPayload) => {
-      setRoom((current) => current ? mergeAuctionIntoRoom(current, auction) : current);
+      const productSnapshot = productFromAuction(auction, room?.currentProduct);
+      setEndedAuctionProduct(productSnapshot);
+      setRoom((current) => {
+        if (!current) return current;
+        const nextRoom = mergeAuctionIntoRoom(current, auction);
+        mobilePageCache.liveRooms.set(liveId, { room: nextRoom, queue, ranking, auctionId: auction.id });
+        return nextRoom;
+      });
       setPanel(auction.highestBidderId && auction.highestBidderId === currentUserId ? "success" : "lost");
       refreshRoom();
     });
     socket.on("viewer_count_update", ({ auctionId: eventAuctionId, liveSessionId, viewerCount }: ViewerCountPayload) => {
       const currentAuctionId = auctionIdRef.current;
-      setRoom((current) => current && (liveSessionId === liveId || !eventAuctionId || eventAuctionId === currentAuctionId) ? { ...current, viewers: String(viewerCount) } : current);
+        setRoom((current) => current && (liveSessionId === liveId || !eventAuctionId || eventAuctionId === currentAuctionId) ? { ...current, viewers: String(viewerCount) } : current);
     });
     socket.on("chat_history", ({ messages }: ChatHistoryPayload) => {
       setComments(messages.map((message) => ({ id: message.id, user: message.nickname, text: message.content })));
@@ -576,8 +961,8 @@ function LiveRoomPage() {
       setComments((current) => current.some((item) => item.id === message.id) ? current : [...current.slice(-40), { id: message.id, user: message.nickname, text: message.content }]);
     });
     socket.on("connect_error", (error) => {
-      setRoomTip(error.message || "实时连接失败");
-      window.setTimeout(() => setRoomTip(null), 1600);
+      setConnected(false);
+      setRoomTip(error.message || "实时连接失败，正在重连");
     });
 
     socket.connect();
@@ -587,6 +972,7 @@ function LiveRoomPage() {
       if (auctionIdRef.current) socket.emit("leave_auction", { auctionId: auctionIdRef.current });
       socket.disconnect();
       socketRef.current = null;
+      setConnected(false);
       if (liveEndedTimer.current) {
         window.clearTimeout(liveEndedTimer.current);
         liveEndedTimer.current = null;
@@ -619,18 +1005,8 @@ function LiveRoomPage() {
     const frameId = window.requestAnimationFrame(scrollCommentsToLatest);
     return () => {
       window.cancelAnimationFrame(frameId);
-      if (scrollIdleTimer.current) {
-        window.clearTimeout(scrollIdleTimer.current);
-      }
     };
   }, []);
-
-  const handleCommentScroll = () => {
-    if (scrollIdleTimer.current) {
-      window.clearTimeout(scrollIdleTimer.current);
-    }
-    scrollIdleTimer.current = window.setTimeout(scrollCommentsToLatest, 900);
-  };
 
   if (!room) {
     return (
@@ -650,9 +1026,27 @@ function LiveRoomPage() {
           <div className="host-face">{room.merchant.slice(0, 1) || "商"}</div>
           <div>
             <h1>{room.title}</h1>
-            <p>{room.merchant} <span>●</span></p>
+            <p>
+              {room.merchant} <span>●</span> {room.liveState === "PAUSED" ? "等待恢复" : "直播中"}
+            </p>
           </div>
-          <span className="live-pill">直播中</span>
+          {!followed && (
+            <button
+              className="follow-host-btn"
+              type="button"
+              onClick={() => {
+                followHost(room.hostId, getMobileToken())
+                  .then(() => {
+                    setFollowed(true);
+                    showRoomTip("已关注该商家");
+                  })
+                  .catch((error) => showRoomTip(error instanceof Error ? error.message : "关注失败"));
+              }}
+            >
+              关注
+            </button>
+          )}
+          {followed && <span className="live-pill">已关注</span>}
           <button aria-label="返回" type="button" onClick={() => navigate(source)}>
             <X size={28} />
           </button>
@@ -675,11 +1069,15 @@ function LiveRoomPage() {
           </button>
         </div>
         {roomTip && <div className="live-room-tip">{roomTip}</div>}
+        {!connected && !liveEnded && <div className="live-room-connection">实时连接中断，正在重连...</div>}
+        {room.liveState === "PAUSED" && !pausedNoticeDismissed && !liveEnded && (
+          <LivePausedNotice merchant={room.merchant} onClose={() => setPausedNoticeDismissed(true)} />
+        )}
 
       </div>
 
       <div className={expandedProduct ? "live-bottom-stack is-expanded" : "live-bottom-stack"}>
-        <div className="chat-feed" ref={commentsRef} onScroll={handleCommentScroll}>
+        <div className="chat-feed" ref={commentsRef}>
           {comments.length ? comments.map((comment) => (
             <p key={comment.id}><b>{comment.user}：</b>{comment.text}</p>
           )) : <p className="system-comment">暂无评论，来发第一条吧</p>}
@@ -707,11 +1105,11 @@ function LiveRoomPage() {
                   <span>当前领先 <strong>{product.leader}</strong></span>
                 </div>
                 <div className="my-bid-strip">
-                  <span>下一口价：{money(product.nextPrice)}</span>
+                  <span>{isAuctionRunning ? `下一口价：${money(product.nextPrice)}` : "等待商家开始竞拍"}</span>
                   <button type="button" onClick={() => setPanel("ranking")}>参与人数：{ranking.length} <ChevronRight size={15} /></button>
                 </div>
-                <button className="primary-cta" type="button" onClick={() => setPanel("bid")}>
-                  立即出价 {money(product.nextPrice)}
+                <button className="primary-cta" type="button" disabled={!isAuctionRunning} onClick={() => setPanel("bid")}>
+                  {isAuctionRunning ? `立即出价 ${money(product.nextPrice)}` : "等待开拍"}
                 </button>
               </>
             ) : (
@@ -719,6 +1117,7 @@ function LiveRoomPage() {
                 <div className="empty-product-art">无</div>
                 <h2>暂无当前拍品</h2>
                 <p>本场还没有新的拍品开始竞拍</p>
+                <button type="button" onClick={() => setExpandedProduct(false)}>收起</button>
               </div>
             )}
           </section>
@@ -749,7 +1148,7 @@ function LiveRoomPage() {
                 {item.product ? <ProductArt tone={item.product.imageTone} imageUrl={item.product.imageUrl} label={item.product.name} /> : <div className="empty-product-art">无</div>}
                 <div>
                   <strong>{item.product?.name ?? "无"}</strong>
-                  <p>{item.type === "current" && item.product ? `当前 ${money(item.product.currentPrice)}` : item.product ? "即将开始" : "暂无下一个拍品"}</p>
+                  <p>{item.type === "current" && item.product ? (item.product.auctionStatus === "RUNNING" ? `当前 ${money(item.product.currentPrice)}` : "等待开拍") : item.product ? "即将开始" : "暂无下一个拍品"}</p>
                 </div>
                 {item.product && (
                   <em aria-hidden="true">
@@ -764,13 +1163,24 @@ function LiveRoomPage() {
 
       <nav className="live-tools">
         <button type="button" disabled={!product} onClick={() => setPanel("detail")}><ShoppingBag size={18} /> 商品详情</button>
-        <button type="button" disabled={!product} onClick={() => setPanel("ranking")}><Trophy size={18} /> 排行榜</button>
+        <button
+          type="button"
+          onClick={() => {
+            if (!auctionId && ranking.length === 0) {
+              showRoomTip("暂无正在竞拍，排行榜为空");
+              return;
+            }
+            setPanel("ranking");
+          }}
+        >
+          <Trophy size={18} /> 排行榜
+        </button>
         <button type="button" onClick={() => setPanel("queue")}><ListOrdered size={18} /> 拍品队列({queue.length})</button>
       </nav>
 
         <footer className="comment-bar">
-        <input value={commentText} disabled={liveEnded} onChange={(event) => setCommentText(event.target.value)} placeholder={liveEnded ? "直播已结束" : commentSent ? "已发送到直播间" : "说点什么..."} />
-        <button type="button" onClick={() => {
+        <input value={commentText} disabled={liveEnded || commentSubmitting} onChange={(event) => setCommentText(event.target.value)} placeholder={liveEnded ? "直播已结束" : commentSent ? "已发送到直播间" : "说点什么..."} />
+        <button type="button" disabled={commentSubmitting} onClick={() => {
           if (liveEnded) {
             showRoomTip("直播已结束");
             return;
@@ -784,7 +1194,9 @@ function LiveRoomPage() {
             showRoomTip("直播间连接中，请稍后再试");
             return;
           }
+          setCommentSubmitting(true);
           socketRef.current.emit("send_chat", { liveSessionId: liveId, auctionId: auctionId ?? undefined, content }, (response: { ok: boolean; message?: string }) => {
+            setCommentSubmitting(false);
             if (!response.ok) {
               showRoomTip(response.message ?? "发送失败");
               return;
@@ -795,20 +1207,24 @@ function LiveRoomPage() {
           });
         }}>
           <Send size={20} />
-          发送
+          {commentSubmitting ? "发送中" : "发送"}
         </button>
       </footer>
 
       {panel && (
-        product || panel === "queue" ? (
+        product || endedAuctionProduct || panel === "queue" || panel === "ranking" ? (
           <LivePanel
             panel={panel}
             product={product ?? null}
+            resultProduct={endedAuctionProduct}
             queue={queue}
             ranking={ranking}
             auctionId={auctionId}
             socket={socketRef.current}
-            onClose={() => setPanel(null)}
+            onClose={() => {
+              setPanel(null);
+              setEndedAuctionProduct(null);
+            }}
             onPanel={setPanel}
             onTip={(text) => {
               setRoomTip(text);
@@ -832,6 +1248,21 @@ function LiveEndedDialog({ onExit }: { onExit: () => void }) {
         <button className="primary-cta" type="button" onClick={onExit}>立即返回</button>
       </section>
     </div>
+  );
+}
+
+function LivePausedNotice({ merchant, onClose }: { merchant: string; onClose: () => void }) {
+  return (
+    <aside className="live-paused-notice" role="status">
+      <button type="button" aria-label="关闭主播离开提醒" onClick={onClose}>
+        <X size={18} />
+      </button>
+      <Clock size={22} />
+      <div>
+        <strong>主播暂时离开</strong>
+        <p>{merchant} 当前未推流，直播间内容仍可继续浏览。</p>
+      </div>
+    </aside>
   );
 }
 
@@ -859,6 +1290,7 @@ function Sheet({ children, onClose, title }: { children: React.ReactNode; onClos
 function LivePanel({
   panel,
   product,
+  resultProduct,
   queue,
   ranking,
   auctionId,
@@ -869,6 +1301,7 @@ function LivePanel({
 }: {
   panel: Exclude<Panel, null>;
   product: MobileProduct | null;
+  resultProduct: MobileProduct | null;
   queue: MobileProduct[];
   ranking: RankingRow[];
   auctionId: string | null;
@@ -879,7 +1312,7 @@ function LivePanel({
 }) {
   const [queueReminded, setQueueReminded] = useState<string[]>([]);
 
-  if (!product && panel !== "queue") return null;
+  if (!product && !resultProduct && panel !== "queue") return null;
 
   if (panel === "detail") {
     if (!product) return null;
@@ -974,15 +1407,16 @@ function LivePanel({
     return <BidSheet product={product} auctionId={auctionId} socket={socket} onClose={onClose} onPanel={onPanel} onTip={onTip} />;
   }
 
-  if (!product) return null;
+  const resultDialogProduct = resultProduct ?? product;
+  if (!resultDialogProduct) return null;
 
   if (panel === "lost") {
     return (
-      <ResultDialog title="落槌定音" subtitle="本轮竞拍已结束" product={product} onClose={onClose} action="继续看下一件" />
+      <ResultDialog title="落槌定音" subtitle="本轮竞拍已结束" product={resultDialogProduct} onClose={onClose} action="继续看下一件" />
     );
   }
 
-  return <ResultDialog title="恭喜竞拍成功" subtitle="您已成功竞得该拍品" product={product} onClose={onClose} action="确认地址并支付" />;
+  return <ResultDialog title="恭喜竞拍成功" subtitle="您已成功竞得该拍品" product={resultDialogProduct} onClose={onClose} action="确认地址并支付" />;
 }
 
 function ResultDialog({ title, subtitle, product, action, onClose }: { title: string; subtitle: string; product: MobileProduct; action: string; onClose: () => void }) {
@@ -1032,6 +1466,22 @@ function BidSheet({
   onTip: (text: string) => void;
 }) {
   const [bidPrice, setBidPrice] = useState(product.nextPrice);
+  const [cooldown, setCooldown] = useState(0);
+  const [submitting, setSubmitting] = useState(false);
+  const canBid = product.auctionStatus === "RUNNING" && Boolean(auctionId);
+  const cooling = cooldown > 0 || submitting;
+
+  useEffect(() => {
+    setBidPrice(product.nextPrice);
+  }, [product.id, product.nextPrice]);
+
+  useEffect(() => {
+    if (cooldown <= 0) return undefined;
+    const timer = window.setInterval(() => {
+      setCooldown((value) => Math.max(0, value - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [cooldown]);
 
   return (
     <Sheet title="立即出价" onClose={onClose}>
@@ -1039,7 +1489,7 @@ function BidSheet({
         <ProductArt tone={product.imageTone} imageUrl={product.imageUrl} label={product.name} />
         <div>
           <h3>{product.name}</h3>
-          <p>距竞拍结束仅剩 <b>{product.countdown}</b></p>
+          <p>{canBid ? <>距竞拍结束仅剩 <b>{product.countdown}</b></> : "当前拍品尚未开始竞拍"}</p>
           <div>
             <span>当前最高价 <strong>{money(product.currentPrice)}</strong></span>
             <span>下一口价 <strong>{money(product.nextPrice)}</strong></span>
@@ -1047,25 +1497,27 @@ function BidSheet({
         </div>
       </div>
       <div className="bid-stepper">
-        <button type="button" onClick={() => setBidPrice((value) => Math.max(product.nextPrice, value - product.increment))}>−</button>
+        <button type="button" disabled={!canBid || cooling} onClick={() => setBidPrice((value) => Math.max(product.nextPrice, value - product.increment))}>−</button>
         <strong>{money(bidPrice)}</strong>
-        <button type="button" onClick={() => setBidPrice((value) => Math.min(product.capPrice, value + product.increment))}>＋</button>
+        <button type="button" disabled={!canBid || cooling} onClick={() => setBidPrice((value) => Math.min(product.capPrice, value + product.increment))}>＋</button>
       </div>
       <p className="bid-tip">高于当前价 {money(product.increment)}，出价即视为同意竞拍规则</p>
-      <button className="primary-cta" type="button" onClick={() => {
+      <button className={cooling ? "primary-cta bid-submit-cooling" : "primary-cta"} type="button" disabled={!canBid || cooling} onClick={() => {
         if (!auctionId || !socket) {
           onTip("当前没有可出价的竞拍");
           return;
         }
+        setSubmitting(true);
         socket.emit("place_bid", { auctionId, amount: bidPrice }, (response: { ok: boolean; message?: string }) => {
+          setSubmitting(false);
           if (!response.ok) {
             onTip(response.message ?? "出价失败");
             return;
           }
           onTip("出价成功");
-          onClose();
+          setCooldown(3);
         });
-      }}>立即出价</button>
+      }}>{submitting ? "提交中..." : cooling ? `请等待 ${cooldown}s` : "立即出价"}</button>
     </Sheet>
   );
 }
@@ -1073,24 +1525,29 @@ function BidSheet({
 function OrdersPage() {
   const location = useLocation();
   const navigate = useNavigate();
-  const tabs = ["全部", "待支付", "待发货", "已发货", "已完成"];
+  const tabs = ["全部", "待支付", "待发货", "已发货", "已完成", "已取消"];
   const initialTab = new URLSearchParams(location.search).get("tab");
   const [tab, setTab] = useState(tabs.includes(initialTab ?? "") ? initialTab! : "全部");
-  const [orders, setOrders] = useState<MobileOrder[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [orders, setOrders] = useState<MobileOrder[]>(() => mobilePageCache.orders ?? []);
+  const [loading, setLoading] = useState(!mobilePageCache.orders);
   const list = tab === "全部" ? orders : orders.filter((order) => order.status === tab);
 
   useEffect(() => {
     fetchMobileOrders(getMobileToken())
-      .then(({ orders }) => setOrders(orders))
-      .catch(() => setOrders([]))
+      .then(({ orders }) => {
+        cacheOrders(orders);
+        setOrders(orders);
+      })
+      .catch(() => {
+        if (!mobilePageCache.orders) setOrders([]);
+      })
       .finally(() => setLoading(false));
   }, []);
 
   return (
     <main className="mobile-shell page-shell">
       <PageHeader title="我的订单" fallback="/mobile/mine" />
-      <div className="page-tabs">
+      <div className="page-tabs order-tabs">
         {tabs.map((item) => (
           <button
             className={tab === item ? "active" : ""}
@@ -1106,7 +1563,7 @@ function OrdersPage() {
         ))}
       </div>
       <div className="order-list">
-        {loading && <div className="empty-block table-empty">正在加载订单...</div>}
+        {loading && list.length === 0 && <div className="empty-block table-empty">正在加载订单...</div>}
         {!loading && list.length === 0 && <div className="empty-block table-empty">暂无订单</div>}
         {list.map((order) => <OrderCard key={order.id} order={order} from={routeSource(location)} />)}
       </div>
@@ -1127,7 +1584,7 @@ function OrderCard({ order, from }: { order: MobileOrder; from: string }) {
           <h3>{order.product.name}</h3>
           <p>订单编号：{order.id}</p>
           <div className="price-box">
-            成交价 <strong>{money(order.paidAmount)}</strong>
+            成交价 <strong>{money(order.goodsAmount)}</strong>
           </div>
           {order.deadline && <p className="deadline"><Clock size={15} /> 请在 <b>{order.deadline}</b> 内完成支付</p>}
         </div>
@@ -1145,26 +1602,50 @@ function OrderCard({ order, from }: { order: MobileOrder; from: string }) {
 function OrderDetailPage() {
   const { orderId } = useParams();
   const location = useLocation();
-  const [order, setOrder] = useState<MobileOrder | null>(null);
-  const [addresses, setAddresses] = useState<Address[]>([]);
-  const [bidItems, setBidItems] = useState<BidHistoryItem[]>([]);
-  const [status, setStatus] = useState<MobileOrder["status"]>("待支付");
+  const cachedOrder = orderId ? mobilePageCache.orderDetails.get(orderId) : undefined;
+  const [order, setOrder] = useState<MobileOrder | null>(() => cachedOrder ?? null);
+  const [addresses, setAddresses] = useState<Address[]>(() => mobilePageCache.addresses ?? []);
+  const [bidItems, setBidItems] = useState<BidHistoryItem[]>(() => mobilePageCache.bidHistory ?? []);
+  const [status, setStatus] = useState<MobileOrder["status"]>(() => cachedOrder?.status ?? "待支付");
+  const [loading, setLoading] = useState(!cachedOrder);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [pendingOrderAction, setPendingOrderAction] = useState<"pay" | "cancel" | "complete" | null>(null);
+
+  const showOrderNotice = (text: string) => {
+    setNotice(text);
+    window.setTimeout(() => setNotice(null), 1600);
+  };
+
   useEffect(() => {
     if (!orderId) return;
+    const cached = mobilePageCache.orderDetails.get(orderId);
+    if (cached) {
+      setOrder(cached);
+      setStatus(cached.status);
+      setLoading(false);
+    }
+    setLoading(!cached);
     Promise.allSettled([
       fetchMobileOrder(orderId, getMobileToken()),
       fetchAddresses(getMobileToken()),
       fetchBidHistory(getMobileToken())
     ]).then(([orderResult, addressResult, bidHistoryResult]) => {
       if (orderResult.status === "fulfilled") {
+        cacheOrder(orderResult.value.order);
         setOrder(orderResult.value.order);
         setStatus(orderResult.value.order.status);
       } else {
-        setOrder(null);
+        setOrder(cached ?? null);
+        if (!cached) showOrderNotice(orderResult.reason instanceof Error ? orderResult.reason.message : "订单加载失败，请稍后重试");
       }
 
-      setAddresses(addressResult.status === "fulfilled" ? addressResult.value.addresses : []);
-      setBidItems(bidHistoryResult.status === "fulfilled" ? bidHistoryResult.value.items : []);
+      const nextAddresses = addressResult.status === "fulfilled" ? addressResult.value.addresses : mobilePageCache.addresses ?? [];
+      const nextBidItems = bidHistoryResult.status === "fulfilled" ? bidHistoryResult.value.items : mobilePageCache.bidHistory ?? [];
+      cacheAddresses(nextAddresses);
+      mobilePageCache.bidHistory = nextBidItems;
+      setAddresses(nextAddresses);
+      setBidItems(nextBidItems);
+      setLoading(false);
     });
   }, [orderId]);
 
@@ -1172,7 +1653,8 @@ function OrderDetailPage() {
     return (
       <main className="mobile-shell page-shell order-detail">
         <PageHeader title="订单详情" fallback="/mobile/orders" />
-        <div className="empty-block table-empty">正在加载订单...</div>
+        {notice && <div className="mobile-toast">{notice}</div>}
+        <div className="empty-block table-empty">{loading ? "正在加载订单..." : "订单加载失败"}</div>
       </main>
     );
   }
@@ -1184,11 +1666,12 @@ function OrderDetailPage() {
   return (
     <main className="mobile-shell page-shell order-detail">
       <PageHeader title="订单详情" fallback="/mobile/orders" />
+      {notice && <div className="mobile-toast">{notice}</div>}
       <section className="pay-status">
         <Wallet size={32} />
         <div>
           <h1>{status}</h1>
-          <p>{status === "待支付" ? "请完成支付，支付后等待发货" : status === "已发货" ? "商品已发出，请留意物流进度" : status === "已完成" ? "订单已完成，感谢您的竞拍" : "支付完成，请等待发货"}</p>
+          <p>{status === "待支付" ? "请完成支付，支付后等待发货" : status === "已发货" ? "商品已发出，请留意物流进度" : status === "已完成" ? "订单已完成，感谢您的竞拍" : status === "已取消" ? "订单已取消，无法继续支付" : "支付完成，请等待发货"}</p>
         </div>
         <span>{status === "待支付" ? order.deadline ?? "待支付" : status}</span>
       </section>
@@ -1199,7 +1682,7 @@ function OrderDetailPage() {
             <h3>{order.product.name}</h3>
             <p>{order.product.lotNo}</p>
             <em>直播拍卖</em>
-            <strong>{money(order.paidAmount)}</strong>
+            <strong>{money(order.goodsAmount)}</strong>
           </div>
         </div>
       </DetailBlock>
@@ -1237,15 +1720,15 @@ function OrderDetailPage() {
         </DetailBlock>
       )}
       <DetailBlock title="支付信息" icon={<CreditCard size={18} />}>
-        <InfoLine label="商品金额" value={money(order.paidAmount)} />
-        <InfoLine label="运费" value="¥0.00" />
+        <InfoLine label="商品金额" value={money(order.goodsAmount)} />
+        <InfoLine label="运费" value={order.shippingFee > 0 ? money(order.shippingFee) : "包邮"} />
         <InfoLine label="应付金额" value={money(order.paidAmount)} strong />
       </DetailBlock>
       <DetailBlock title="竞拍信息" icon={<Gavel size={18} />}>
         <InfoLine label="直播间" value={order.liveTitle} />
         <InfoLine label="竞拍结束时间" value="以订单生成时间为准" />
         <InfoLine label="出价次数" value={bidInfo ? `${bidInfo.bidCount}次` : "暂无记录"} />
-        <InfoLine label="最终成交价" value={money(order.paidAmount)} strong />
+        <InfoLine label="最终成交价" value={money(order.goodsAmount)} strong />
       </DetailBlock>
       <DetailBlock title="订单编号" icon={<ClipboardList size={18} />}>
         <InfoLine label={order.id} value="复制" />
@@ -1257,29 +1740,45 @@ function OrderDetailPage() {
         </div>
         <div className="pay-footer-actions">
           {status === "待支付" && <button type="button" onClick={() => {
+            if (pendingOrderAction) return;
+            setPendingOrderAction("pay");
             payMobileOrder(order.id, getMobileToken()).then(({ order }) => {
+              cacheOrder(order);
               setOrder(order);
               setStatus(order.status);
-            }).catch((error) => window.alert(error instanceof Error ? error.message : "支付失败"));
-          }}>立即支付</button>}
+              showOrderNotice("支付成功");
+            }).catch((error) => showOrderNotice(error instanceof Error ? error.message : "支付失败"))
+              .finally(() => setPendingOrderAction(null));
+          }} disabled={Boolean(pendingOrderAction)}>{pendingOrderAction === "pay" ? "支付中..." : "立即支付"}</button>}
           {status === "待支付" && <button type="button" className="ghost-action" onClick={() => {
+            if (pendingOrderAction) return;
+            setPendingOrderAction("cancel");
             cancelMobileOrder(order.id, getMobileToken()).then(({ order }) => {
+              cacheOrder(order);
               setOrder(order);
               setStatus(order.status);
-            }).catch((error) => window.alert(error instanceof Error ? error.message : "取消失败"));
-          }}>取消订单</button>}
+              showOrderNotice("订单已取消");
+            }).catch((error) => showOrderNotice(error instanceof Error ? error.message : "取消失败"))
+              .finally(() => setPendingOrderAction(null));
+          }} disabled={Boolean(pendingOrderAction)}>{pendingOrderAction === "cancel" ? "取消中..." : "取消订单"}</button>}
           {status === "待发货" && (
             <Link className="pay-link" to="/mobile/addresses" state={{ from: routeSource(location), mode: "selectAddress", orderId: order.id }}>
               修改地址
             </Link>
           )}
           {status === "已发货" && <button type="button" onClick={() => {
+            if (pendingOrderAction) return;
+            setPendingOrderAction("complete");
             completeMobileOrder(order.id, getMobileToken()).then(({ order }) => {
+              cacheOrder(order);
               setOrder(order);
               setStatus(order.status);
-            });
-          }}>确认收货</button>}
+              showOrderNotice("已确认收货");
+            }).catch((error) => showOrderNotice(error instanceof Error ? error.message : "确认失败"))
+              .finally(() => setPendingOrderAction(null));
+          }} disabled={Boolean(pendingOrderAction)}>{pendingOrderAction === "complete" ? "确认中..." : "确认收货"}</button>}
           {status === "已完成" && <button type="button">已完成</button>}
+          {status === "已取消" && <button type="button" disabled>已取消</button>}
         </div>
       </footer>
     </main>
@@ -1292,14 +1791,22 @@ function BidHistoryPage() {
   const tabs = ["全部", "竞拍中", "已拍中", "未拍中", "已取消"];
   const initialTab = new URLSearchParams(location.search).get("tab");
   const [tab, setTab] = useState(tabs.includes(initialTab ?? "") ? initialTab! : "竞拍中");
-  const [items, setItems] = useState<BidHistoryItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [items, setItems] = useState<BidHistoryItem[]>(() => mobilePageCache.bidHistory ?? []);
+  const [loading, setLoading] = useState(!mobilePageCache.bidHistory);
   const list = useMemo(() => tab === "全部" ? items : items.filter((item) => item.status === tab), [items, tab]);
 
   useEffect(() => {
     fetchBidHistory(getMobileToken())
-      .then(({ items }) => setItems(items))
-      .catch(() => setItems([]))
+      .then(({ items }) => {
+        mobilePageCache.bidHistory = items;
+        if (mobilePageCache.mine) {
+          mobilePageCache.mine = { ...mobilePageCache.mine, bidItems: items };
+        }
+        setItems(items);
+      })
+      .catch(() => {
+        if (!mobilePageCache.bidHistory) setItems([]);
+      })
       .finally(() => setLoading(false));
   }, []);
 
@@ -1322,7 +1829,7 @@ function BidHistoryPage() {
         ))}
       </div>
       <div className="bid-history-list">
-        {loading && <div className="empty-block table-empty">正在加载竞拍记录...</div>}
+        {loading && list.length === 0 && <div className="empty-block table-empty">正在加载竞拍记录...</div>}
         {!loading && list.length === 0 && <div className="empty-block table-empty">暂无竞拍记录</div>}
         {list.map((item) => (
           <article className="bid-history-card" key={item.id}>
@@ -1351,14 +1858,19 @@ function AddressesPage() {
   const selectingForOrder = routeState?.mode === "selectAddress";
   const orderId = routeState?.orderId;
   const emptyAddress: Address = { id: "", name: "", phone: "", detail: "", isDefault: false };
-  const [addresses, setAddresses] = useState<Address[]>([]);
+  const [addresses, setAddresses] = useState<Address[]>(() => mobilePageCache.addresses ?? []);
   const [editingAddress, setEditingAddress] = useState<Address | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     fetchAddresses(getMobileToken())
-      .then(({ addresses }) => setAddresses(addresses))
-      .catch(() => setAddresses([]));
+      .then(({ addresses }) => {
+        cacheAddresses(addresses);
+        setAddresses(addresses);
+      })
+      .catch(() => {
+        if (!mobilePageCache.addresses) setAddresses([]);
+      });
   }, []);
 
   const showAddressNotice = (text: string) => {
@@ -1369,6 +1881,7 @@ function AddressesPage() {
   const setDefaultAddressRequest = (addressId: string) => {
     setDefaultAddressApi(addressId, getMobileToken())
       .then(({ addresses }) => {
+        cacheAddresses(addresses);
         setAddresses(addresses);
         showAddressNotice("已设为默认地址");
       })
@@ -1381,10 +1894,12 @@ function AddressesPage() {
     };
     setDefaultAddressApi(addressId, getMobileToken())
       .then(({ addresses }) => {
+        cacheAddresses(addresses);
         setAddresses(addresses);
         return orderId ? updateMobileOrderAddress(orderId, addressId, getMobileToken()) : null;
       })
-      .then(() => {
+      .then((result) => {
+        if (result) cacheOrder(result.order);
         showAddressNotice("收货地址已选择");
         afterChoose();
       })
@@ -1398,7 +1913,8 @@ function AddressesPage() {
       setEditingAddress(null);
       const assignOrder = orderId && addressId ? updateMobileOrderAddress(orderId, addressId, getMobileToken()) : Promise.resolve();
       assignOrder
-        .then(() => {
+        .then((result) => {
+          if (result) cacheOrder(result.order);
           showAddressNotice(message);
           if (source) window.setTimeout(() => navigate(source), 180);
         })
@@ -1408,14 +1924,22 @@ function AddressesPage() {
     if (editingAddress.id) {
       updateAddress(editingAddress.id, payload, getMobileToken())
         .then(({ address }) => {
-          setAddresses((current) => current.map((item) => item.id === address.id ? address : item));
+          setAddresses((current) => {
+            const next = current.map((item) => item.id === address.id ? address : item);
+            cacheAddresses(next);
+            return next;
+          });
           afterSave("地址已更新", address.id);
         })
         .catch((error) => showAddressNotice(error instanceof Error ? error.message : "保存失败"));
     } else {
       createAddress(payload, getMobileToken())
         .then(({ address }) => {
-          setAddresses((current) => [address, ...current]);
+          setAddresses((current) => {
+            const next = [address, ...current];
+            cacheAddresses(next);
+            return next;
+          });
           afterSave("地址已新增", address.id);
         })
         .catch((error) => showAddressNotice(error instanceof Error ? error.message : "保存失败"));
@@ -1521,6 +2045,84 @@ function SettingsPage({ user, onLogout }: { user: AuthUser | null; onLogout: () 
   );
 }
 
+function FollowingPage() {
+  const [followingHosts, setFollowingHosts] = useState<FollowingHostItem[]>(() => mobilePageCache.following ?? []);
+  const [loading, setLoading] = useState(!mobilePageCache.following);
+  const [notice, setNotice] = useState<string | null>(null);
+  const location = useLocation();
+
+  const reload = useCallback(() => {
+    setLoading(!mobilePageCache.following);
+    fetchFollowingHosts(getMobileToken())
+      .then(({ follows }) => {
+        mobilePageCache.following = follows;
+        if (mobilePageCache.mine) {
+          mobilePageCache.mine = { ...mobilePageCache.mine, followingHosts: follows };
+        }
+        setFollowingHosts(follows);
+      })
+      .catch(() => {
+        if (!mobilePageCache.following) setFollowingHosts([]);
+      })
+      .finally(() => setLoading(false));
+  }, []);
+
+  useEffect(() => {
+    reload();
+  }, [reload]);
+
+  const removeFollow = (hostId: string) => {
+    unfollowHost(hostId, getMobileToken())
+      .then(() => {
+        setFollowingHosts((current) => {
+          const next = current.filter((item) => item.host.id !== hostId);
+          mobilePageCache.following = next;
+          if (mobilePageCache.mine) {
+            mobilePageCache.mine = { ...mobilePageCache.mine, followingHosts: next };
+          }
+          for (const [key, value] of mobilePageCache.hall) {
+            mobilePageCache.hall.set(key, {
+              ...value,
+              followIds: value.followIds.filter((id) => id !== hostId),
+              rooms: value.rooms.map((room) => room.hostId === hostId ? { ...room, isFollowed: false } : room)
+            });
+          }
+          return next;
+        });
+        setNotice("已取消关注");
+        window.setTimeout(() => setNotice(null), 1400);
+      })
+      .catch((error) => {
+        setNotice(error instanceof Error ? error.message : "取消关注失败");
+        window.setTimeout(() => setNotice(null), 1400);
+      });
+  };
+
+  return (
+    <main className="mobile-shell page-shell">
+      <PageHeader title="关注主播" fallback="/mobile/mine" />
+      {notice && <div className="mobile-toast">{notice}</div>}
+      <section className="following-list">
+        {loading && followingHosts.length === 0 && <div className="empty-block table-empty">正在加载关注列表...</div>}
+        {!loading && followingHosts.length === 0 && <div className="empty-block table-empty">暂无关注的主播</div>}
+        {followingHosts.map((item) => (
+          <article className="following-card" key={item.host.id}>
+            <div className="following-avatar">{item.host.nickname.slice(0, 1).toUpperCase()}</div>
+            <div className="following-main">
+              <strong>{item.host.nickname}</strong>
+              <span>{item.live?.liveState === "PAUSED" ? "等待恢复" : item.live?.liveState === "LIVE" ? "直播中" : "待开播"}</span>
+            </div>
+            <div className="following-actions">
+              {item.live?.liveState === "LIVE" && <Link to={`/mobile/live/${item.live.id}`} state={{ from: routeSource(location) }}>进入</Link>}
+              <button type="button" onClick={() => removeFollow(item.host.id)}>取消关注</button>
+            </div>
+          </article>
+        ))}
+      </section>
+    </main>
+  );
+}
+
 function ShieldIcon({ size = 20 }: { size?: number }) {
   return <Wallet size={size} />;
 }
@@ -1570,23 +2172,84 @@ function InfoTable({ product }: { product: MobileProduct }) {
 }
 
 function LoginPage({ onAuthenticated }: { onAuthenticated: (response: AuthResponse) => void }) {
-  const [mode, setMode] = useState<"login" | "register">("login");
+  const [mode, setMode] = useState<"login" | "register" | "reset">("login");
   const [showPassword, setShowPassword] = useState(false);
   const [nickname, setNickname] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [sendingCode, setSendingCode] = useState(false);
+  const [codeCountdown, setCodeCountdown] = useState(0);
   const [message, setMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (codeCountdown <= 0) return;
+    const timer = window.setTimeout(() => setCodeCountdown((value) => value - 1), 1000);
+    return () => window.clearTimeout(timer);
+  }, [codeCountdown]);
+
+  function switchMode(nextMode: "login" | "register" | "reset") {
+    setMode(nextMode);
+    setMessage(null);
+    setCode("");
+  }
+
+  async function handleSendCode() {
+    setMessage(null);
+
+    if (!email.trim()) {
+      setMessage("请先填写邮箱");
+      return;
+    }
+
+    setSendingCode(true);
+    try {
+      const response = await sendVerificationCode(email, mode === "reset" ? "RESET_PASSWORD" : "REGISTER");
+      setMessage(response.message);
+      setCodeCountdown(60);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "验证码发送失败，请稍后重试");
+    } finally {
+      setSendingCode(false);
+    }
+  }
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setMessage(null);
+    const normalizedEmail = email.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      setMessage("请输入有效邮箱");
+      return;
+    }
+    if (password.length < 6) {
+      setMessage("密码至少 6 位");
+      return;
+    }
+    if (mode === "register" && !nickname.trim()) {
+      setMessage("请填写昵称");
+      return;
+    }
+    if (mode !== "login" && !/^\d{6}$/.test(code.trim())) {
+      setMessage("请输入 6 位邮箱验证码");
+      return;
+    }
     setSubmitting(true);
 
     try {
-      const response = mode === "login" ? await login(email, password) : await register(nickname, email, password);
+      if (mode === "reset") {
+        const response = await resetPassword(normalizedEmail, code, password);
+        setMessage(response.message);
+        setPassword("");
+        setCode("");
+        setMode("login");
+        return;
+      }
+
+      const response = mode === "login" ? await login(normalizedEmail, password) : await register(nickname, normalizedEmail, password, code);
       if (response.user.role !== "CUSTOMER") {
-        setMessage("请使用用户账号登录手机端");
+        setMessage("该账号不是用户账号");
         return;
       }
       onAuthenticated(response);
@@ -1609,10 +2272,10 @@ function LoginPage({ onAuthenticated }: { onAuthenticated: (response: AuthRespon
       </section>
 
       <form className="login-card" onSubmit={handleSubmit}>
-        <h2>{mode === "login" ? "手机端登录" : "注册用户账号"}</h2>
+        <h2>{mode === "reset" ? "重置用户密码" : mode === "login" ? "手机端登录" : "注册用户账号"}</h2>
         <div className="login-tabs">
-          <button className={mode === "login" ? "active" : ""} type="button" onClick={() => setMode("login")}>登录</button>
-          <button className={mode === "register" ? "active" : ""} type="button" onClick={() => setMode("register")}>注册</button>
+          <button className={mode === "login" ? "active" : ""} type="button" onClick={() => switchMode("login")}>登录</button>
+          <button className={mode === "register" ? "active" : ""} type="button" onClick={() => switchMode("register")}>注册</button>
         </div>
         {mode === "register" && (
           <label>
@@ -1625,7 +2288,7 @@ function LoginPage({ onAuthenticated }: { onAuthenticated: (response: AuthRespon
           <input type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="请输入邮箱" />
         </label>
         <label>
-          <span>密码</span>
+          <span>{mode === "reset" ? "新密码" : "密码"}</span>
           <div className="password-field">
             <input type={showPassword ? "text" : "password"} value={password} onChange={(event) => setPassword(event.target.value)} placeholder="请输入密码" />
             <button type="button" onClick={() => setShowPassword((value) => !value)} aria-label={showPassword ? "隐藏密码" : "显示密码"}>
@@ -1633,11 +2296,32 @@ function LoginPage({ onAuthenticated }: { onAuthenticated: (response: AuthRespon
             </button>
           </div>
         </label>
+        {mode !== "login" && (
+          <label>
+            <span>邮箱验证码</span>
+            <div className="login-code-row">
+              <input value={code} onChange={(event) => setCode(event.target.value)} inputMode="numeric" maxLength={6} placeholder="请输入 6 位验证码" />
+              <button type="button" disabled={sendingCode || codeCountdown > 0} onClick={handleSendCode}>
+                {codeCountdown > 0 ? `${codeCountdown}秒` : sendingCode ? "发送中" : "获取验证码"}
+              </button>
+            </div>
+          </label>
+        )}
         {message && <p className="login-error">{message}</p>}
         <button className="primary-cta" disabled={submitting} type="submit">
-          {submitting ? "处理中..." : mode === "login" ? "登录并进入直播大厅" : "注册并进入直播大厅"}
+          {submitting ? "处理中..." : mode === "reset" ? "重置密码" : mode === "login" ? "登录并进入直播大厅" : "注册并进入直播大厅"}
         </button>
-        <p className="login-note">{mode === "login" ? "没有账号？点击上方注册，创建账号后参与竞拍。" : "注册后可进入直播间出价，并查看订单和竞拍记录。"}</p>
+        {mode === "login" && (
+          <button className="login-link" type="button" onClick={() => switchMode("reset")}>
+            忘记密码？
+          </button>
+        )}
+        {mode === "reset" && (
+          <button className="login-link" type="button" onClick={() => switchMode("login")}>
+            返回登录
+          </button>
+        )}
+        <p className="login-note">{mode === "reset" ? "重置成功后请使用新密码重新登录。" : mode === "login" ? "没有账号？点击上方注册，创建账号后参与竞拍。" : "注册后可进入直播间出价，并查看订单和竞拍记录。"}</p>
       </form>
     </main>
   );
@@ -1659,6 +2343,8 @@ export default function App() {
   useEffect(() => {
     const token = localStorage.getItem(MOBILE_AUTH_TOKEN_KEY);
     if (!token) {
+      localStorage.removeItem(MOBILE_AUTH_USER_KEY);
+      setAuthUser(null);
       setAuthReady(true);
       return;
     }
@@ -1712,6 +2398,7 @@ export default function App() {
       <Route path="/mobile/login" element={authed ? <Navigate to="/mobile/live-hall" replace /> : <LoginPage onAuthenticated={handleAuthenticated} />} />
       <Route path="/mobile/live-hall" element={authed ? <LiveHallPage /> : <Navigate to="/mobile/login" replace />} />
       <Route path="/mobile/mine" element={authed ? <MinePage user={authUser} /> : <Navigate to="/mobile/login" replace />} />
+      <Route path="/mobile/following" element={authed ? <FollowingPage /> : <Navigate to="/mobile/login" replace />} />
       <Route path="/mobile/live/:liveId" element={authed ? <LiveRoomPage /> : <Navigate to="/mobile/login" replace />} />
       <Route path="/mobile/orders" element={authed ? <OrdersPage /> : <Navigate to="/mobile/login" replace />} />
       <Route path="/mobile/orders/:orderId" element={authed ? <OrderDetailPage /> : <Navigate to="/mobile/login" replace />} />

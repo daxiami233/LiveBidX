@@ -121,7 +121,7 @@ describeDb("websocket auction gateway", () => {
     const buyerSocket = await connect(buyer.token);
 
     await emitAck(buyerSocket, "join_auction", { auctionId: auction.id });
-    const bidUpdate = waitFor<{ auction: { id: string; currentPrice: number; highestBidderId: string } }>(
+    const bidUpdate = waitFor<{ auction: { id: string; currentPrice: number; highestBidderId: string; updatedAt: string } }>(
       buyerSocket,
       "bid_update",
       (payload) => payload.auction.id === auction.id
@@ -133,6 +133,7 @@ describeDb("websocket auction gateway", () => {
     expect(ack.auction.currentPrice).toBe(120);
     expect(update.auction.currentPrice).toBe(120);
     expect(update.auction.highestBidderId).toBe(buyer.user.id);
+    expect(new Date(update.auction.updatedAt).getTime()).not.toBeNaN();
     await disconnect(buyerSocket);
   });
 

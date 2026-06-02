@@ -11,9 +11,10 @@ type OrderDetailPageProps = {
   closeOrder: (id: string) => void;
   exportOrders: () => void;
   openModal: (modal: ModalName, product?: never, orderId?: string) => void;
+  pendingAction?: string | null;
 };
 
-export function OrderDetailPage({ orders, closeOrder, exportOrders, openModal }: OrderDetailPageProps) {
+export function OrderDetailPage({ orders, closeOrder, exportOrders, openModal, pendingAction }: OrderDetailPageProps) {
   const navigate = useNavigate();
   const location = useLocation();
   const { id } = useParams();
@@ -51,8 +52,8 @@ export function OrderDetailPage({ orders, closeOrder, exportOrders, openModal }:
         actions={
           <>
             <Button onClick={() => navigate(returnTo, routeState.returnState ? { state: routeState.returnState } : undefined)}>{returnLabel}</Button>
-            {order.status === "待支付" && <Button onClick={() => closeOrder(order.id)}>关闭订单</Button>}
-            {order.paymentStatus === "已支付" && order.status !== "已完成" && <Button tone="primary" onClick={() => openModal("ship", undefined, order.id)}>去发货</Button>}
+            {order.status === "待支付" && <Button disabled={Boolean(pendingAction)} onClick={() => closeOrder(order.id)}>{pendingAction === `close-order:${order.id}` ? "关闭中..." : "关闭订单"}</Button>}
+            {order.status === "待发货" && <Button tone="primary" disabled={Boolean(pendingAction) || order.status !== "待发货"} onClick={() => openModal("ship", undefined, order.id)}>去发货</Button>}
             <Button tone="primary" onClick={exportOrders}>导出订单</Button>
           </>
         }
@@ -92,9 +93,9 @@ export function OrderDetailPage({ orders, closeOrder, exportOrders, openModal }:
         </section>
         <section className="panel info-list">
           <h2>金额信息</h2>
-          <p>成交价：{money(order.amount)}</p>
-          <p>运费：暂无运费信息</p>
-          <p className="red">实付金额：{order.paymentStatus === "已支付" ? money(order.amount) : "待支付"}</p>
+          <p>成交价：{money(order.bidAmount)}</p>
+          <p>运费：{order.shippingFee > 0 ? money(order.shippingFee) : "包邮"}</p>
+          <p className="red">应付金额：{order.status === "已取消" ? "已取消" : money(order.amount)}</p>
           <p>支付方式：暂无支付方式</p>
           <p>支付时间：{paymentTime}</p>
         </section>
@@ -108,7 +109,7 @@ export function OrderDetailPage({ orders, closeOrder, exportOrders, openModal }:
           <h2>竞拍信息</h2>
           <p>竞拍场次：{order.liveSession}</p>
           <p>订单创建时间：{order.createdAt}</p>
-          <p className="red">成交价：{money(order.amount)}</p>
+          <p className="red">成交价：{money(order.bidAmount)}</p>
           <div className="top-bid-box">
             <strong>出价记录</strong>
             <span>暂无出价排行榜明细，可在竞拍详情中查看数据库返回的出价记录。</span>

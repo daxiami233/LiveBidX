@@ -11,6 +11,23 @@ export function toInt(value: unknown, fallback = NaN) {
   return Number.isFinite(number) ? Math.round(number) : fallback;
 }
 
+export const DB_INT_MAX = 2_147_483_647;
+
+export function isDbInt(value: unknown) {
+  return typeof value === "number"
+    && Number.isInteger(value)
+    && value >= -DB_INT_MAX
+    && value <= DB_INT_MAX;
+}
+
+export function isPositiveDbInt(value: unknown) {
+  return isDbInt(value) && (value as number) > 0;
+}
+
+export function isNonNegativeDbInt(value: unknown) {
+  return isDbInt(value) && (value as number) >= 0;
+}
+
 export function toDate(value: unknown) {
   if (!value) return null;
   const date = new Date(String(value));

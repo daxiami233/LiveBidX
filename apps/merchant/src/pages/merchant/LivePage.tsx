@@ -14,28 +14,37 @@ type LivePageProps = {
   products: Product[];
   liveSessions: LiveSession[];
   activeLive: LiveSession | null;
-  startLive: (liveId?: string) => boolean;
+  startLive: (liveId?: string, onStarted?: () => void) => boolean;
   deleteLive: (liveId: string) => void;
+  pendingAction?: string | null;
   onNotice: (text: string, tone?: Notice["tone"]) => void;
 };
 
-export function LivePage({ products, liveSessions, activeLive, startLive, deleteLive, onNotice }: LivePageProps) {
+export function LivePage({ products, liveSessions, activeLive, startLive, deleteLive, pendingAction, onNotice }: LivePageProps) {
   const navigate = useNavigate();
   const location = useLocation();
+  const today = new Date().toISOString().slice(0, 10);
   const initialTab = new URLSearchParams(location.search).get("tab") === "scheduled" ? "待开播" : new URLSearchParams(location.search).get("tab") === "ended" ? "已结束" : "直播中";
   const [tab, setTab] = useState(initialTab);
   const [keyword, setKeyword] = useState("");
+  const [dateRange, setDateRange] = useState({ start: today, end: today });
   const [page, setPage] = useState(1);
   const active = products.find((item) => item.id === activeLive?.activeAuctionProductId)
     ?? products.find((item) => item.id === activeLive?.currentProductId)
     ?? null;
   const tabCounts = {
-    直播中: liveSessions.filter((item) => item.status === "直播中").length,
+    直播中: liveSessions.filter((item) => item.status === "直播中" || item.status === "等待恢复").length,
     待开播: liveSessions.filter((item) => item.status === "待开播").length,
-    已结束: liveSessions.filter((item) => item.status === "已结束").length
+    已结束: liveSessions.filter((item) => item.status === "已结束" || item.status === "已取消").length
   };
   const filteredLives = liveSessions
-    .filter((item) => item.status === tab)
+    .filter((item) => tab === "直播中" ? item.status === "直播中" || item.status === "等待恢复" : tab === "已结束" ? item.status === "已结束" || item.status === "已取消" : item.status === tab)
+    .filter((item) => {
+      const date = (tab === "已结束" ? item.endedAt ?? item.scheduledAt : item.scheduledAt).slice(0, 10);
+      if (dateRange.start && date < dateRange.start) return false;
+      if (dateRange.end && date > dateRange.end) return false;
+      return true;
+    })
     .filter((item) => keyword ? item.title.includes(keyword) || item.roomId.includes(keyword) : true);
   const pagedLives = filteredLives.slice((page - 1) * livePageSize, page * livePageSize);
 
@@ -93,7 +102,7 @@ export function LivePage({ products, liveSessions, activeLive, startLive, delete
             <div className="live-current-body">
               <div className="live-current-cover">
                 {active ? <img src={active.image} alt={activeLive.title} /> : <PackageOpen size={44} />}
-                <Tag>直播中</Tag>
+                <Tag>{activeLive.status}</Tag>
               </div>
               <div className="live-current-info">
                 <h3>
@@ -139,7 +148,7 @@ export function LivePage({ products, liveSessions, activeLive, startLive, delete
           <section className="panel live-current-panel">
             <div className="empty-live-state">
               <PackageOpen size={38} />
-              <h3>当前没有正在进行的直播</h3>
+              <h3>当前没有正在进行或等待恢复的直播</h3>
               <p>可从待开播场次编辑拍品与开播时间，再进入控制台开始直播。</p>
               <Button tone="primary" onClick={() => setTab("待开播")}>查看待开播</Button>
             </div>
@@ -152,16 +161,22 @@ export function LivePage({ products, liveSessions, activeLive, startLive, delete
             <div>
               <h2>{tab === "直播中" ? "直播中场次" : tab === "待开播" ? "待开播场次" : "已结束直播"}</h2>
               <p>
-                {tab === "直播中" && "正在直播的场次只展示控制台所需的实时信息。"}
+                {tab === "直播中" && "正在直播和等待商家恢复的场次只展示控制台所需的实时信息。"}
                 {tab === "待开播" && "待开播场次用于编辑直播信息、配置拍品队列并进入控制台。"}
                 {tab === "已结束" && "已结束场次用于查看成交结果、在线峰值和复盘数据。"}
               </p>
             </div>
             <div className="live-list-filters">
               <label>
-                <input type="date" aria-label="开始日期" />
+                <input type="date" aria-label="开始日期" value={dateRange.start} onChange={(event) => {
+                  setDateRange((current) => ({ ...current, start: event.target.value }));
+                  setPage(1);
+                }} />
                 <span>~</span>
-                <input type="date" aria-label="结束日期" />
+                <input type="date" aria-label="结束日期" value={dateRange.end} onChange={(event) => {
+                  setDateRange((current) => ({ ...current, end: event.target.value }));
+                  setPage(1);
+                }} />
               </label>
               <label>
                 <input value={keyword} onChange={(event) => {
@@ -264,14 +279,15 @@ export function LivePage({ products, liveSessions, activeLive, startLive, delete
                         <td>
                           <div className="live-row-actions">
                             <Button
+                              disabled={Boolean(pendingAction)}
                               onClick={() => {
-                                startLive(live.id);
+                                startLive(live.id, () => navigate("/live/console"));
                               }}
                             >
-                              开始直播
+                              {pendingAction === `start-live:${live.id}` ? "开始中..." : "开始直播"}
                             </Button>
-                            <Button onClick={() => navigate(`/live/${live.id}/edit?from=scheduled`)}>编辑</Button>
-                            <Button tone="danger" onClick={() => deleteLive(live.id)}>删除</Button>
+                            <Button disabled={Boolean(pendingAction)} onClick={() => navigate(`/live/${live.id}/edit?from=scheduled`)}>编辑</Button>
+                            <Button tone="danger" disabled={Boolean(pendingAction)} onClick={() => deleteLive(live.id)}>{pendingAction === `delete-live:${live.id}` ? "删除中..." : "删除"}</Button>
                           </div>
                         </td>
                       </tr>
@@ -297,8 +313,8 @@ export function LivePage({ products, liveSessions, activeLive, startLive, delete
                         <td>{metrics.peak.toLocaleString()}</td>
                         <td>
                           <div className="live-row-actions">
-                            <Button onClick={() => navigate(`/live/${live.id}/report`)}>查看直播数据</Button>
-                            <Button tone="danger" onClick={() => deleteLive(live.id)}>删除</Button>
+                            <Button disabled={Boolean(pendingAction)} onClick={() => navigate(`/live/${live.id}/report`)}>查看直播数据</Button>
+                            <Button tone="danger" disabled={Boolean(pendingAction)} onClick={() => deleteLive(live.id)}>{pendingAction === `delete-live:${live.id}` ? "删除中..." : "删除"}</Button>
                           </div>
                         </td>
                       </tr>

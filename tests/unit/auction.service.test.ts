@@ -37,6 +37,7 @@ describe("auction.service closeAuction", () => {
       productId: "product-1",
       highestBidderId: "buyer-1",
       currentPrice: 8800,
+      product: { shippingFee: 1200 },
       order: null
     };
     prismaMock.auction.updateMany.mockResolvedValue({ count: 1 });
@@ -54,7 +55,8 @@ describe("auction.service closeAuction", () => {
         auctionId: "auction-1",
         productId: "product-1",
         buyerId: "buyer-1",
-        amount: 8800
+        amount: 10000,
+        shippingFee: 1200
       }
     });
     expect(result).toEqual({ ...auction, status: "ENDED" });
@@ -63,7 +65,7 @@ describe("auction.service closeAuction", () => {
   it("ends a running auction without bids and does not create an order", async () => {
     prismaMock.auction.updateMany.mockResolvedValue({ count: 1 });
     prismaMock.auction.findUnique
-      .mockResolvedValueOnce({ id: "auction-1", productId: "product-1", highestBidderId: null, currentPrice: 1000, order: null })
+      .mockResolvedValueOnce({ id: "auction-1", productId: "product-1", highestBidderId: null, currentPrice: 1000, product: { shippingFee: 0 }, order: null })
       .mockResolvedValueOnce({ id: "auction-1", status: "ENDED" });
 
     await closeAuction("auction-1");
@@ -93,7 +95,7 @@ describe("auction.service closeAuction", () => {
   });
 
   it("does not throw or create duplicate orders when called concurrently", async () => {
-    const auction = { id: "auction-1", productId: "product-1", highestBidderId: "buyer-1", currentPrice: 5000, order: null };
+    const auction = { id: "auction-1", productId: "product-1", highestBidderId: "buyer-1", currentPrice: 5000, product: { shippingFee: 0 }, order: null };
     prismaMock.auction.updateMany
       .mockResolvedValueOnce({ count: 1 })
       .mockResolvedValue({ count: 0 });
@@ -108,7 +110,7 @@ describe("auction.service closeAuction", () => {
     const overrideEndTime = new Date("2026-01-01T00:00:00.000Z");
     prismaMock.auction.updateMany.mockResolvedValue({ count: 1 });
     prismaMock.auction.findUnique
-      .mockResolvedValueOnce({ id: "auction-1", highestBidderId: null, order: null })
+      .mockResolvedValueOnce({ id: "auction-1", highestBidderId: null, product: { shippingFee: 0 }, order: null })
       .mockResolvedValueOnce({ id: "auction-1", status: "ENDED" });
 
     await closeAuction("auction-1", overrideEndTime);
@@ -122,7 +124,7 @@ describe("auction.service closeAuction", () => {
   it("keeps natural expiry endTime unchanged when overrideEndTime is omitted", async () => {
     prismaMock.auction.updateMany.mockResolvedValue({ count: 1 });
     prismaMock.auction.findUnique
-      .mockResolvedValueOnce({ id: "auction-1", highestBidderId: null, order: null })
+      .mockResolvedValueOnce({ id: "auction-1", highestBidderId: null, product: { shippingFee: 0 }, order: null })
       .mockResolvedValueOnce({ id: "auction-1", status: "ENDED" });
 
     await closeAuction("auction-1");

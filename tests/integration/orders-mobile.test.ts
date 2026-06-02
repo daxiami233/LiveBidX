@@ -83,7 +83,7 @@ describeDb("mobile API", () => {
   beforeEach(resetDb);
   afterAll(() => prisma.$disconnect());
 
-  it("filters live rooms without current product and rejects HOST callers", async () => {
+  it("shows live rooms without current product and rejects HOST callers", async () => {
     const host = await createUser("HOST");
     const customer = await createUser("CUSTOMER");
     const product = await createProduct(host.user.id);
@@ -92,8 +92,39 @@ describeDb("mobile API", () => {
 
     await request(app).get("/api/mobile/live-rooms").set(auth(host.token)).expect(403);
     const response = await request(app).get("/api/mobile/live-rooms").set(auth(customer.token)).expect(200);
-    expect(response.body.rooms).toHaveLength(1);
+    expect(response.body.rooms).toHaveLength(2);
     expect(response.body.rooms[0].currentProduct.id).toBe(product.id);
+    expect(response.body.rooms[1].currentProduct).toBeNull();
+  });
+
+  it("filters live rooms by tag and supports follow actions", async () => {
+    const host = await createUser("HOST");
+    const customer = await createUser("CUSTOMER");
+    const product = await createProduct(host.user.id);
+    await createLive(host.user.id, [product.id], { status: "LIVE", currentProductId: product.id, tags: ["珠宝", "新品"] });
+
+    const all = await request(app).get("/api/mobile/live-rooms").set(auth(customer.token)).expect(200);
+    expect(all.body.featuredTags).toContain("关注");
+    expect(all.body.rooms[0].tags).toContain("珠宝");
+    expect(all.body.rooms[0].isFollowed).toBe(false);
+
+    const followed = await request(app).post(`/api/mobile/follows/${host.user.id}`).set(auth(customer.token)).expect(200);
+    expect(followed.body.message).toBe("已关注");
+
+    const followList = await request(app).get("/api/mobile/follows").set(auth(customer.token)).expect(200);
+    expect(followList.body.follows).toHaveLength(1);
+    expect(followList.body.follows[0].host.id).toBe(host.user.id);
+
+    const followRooms = await request(app).get("/api/mobile/live-rooms?tab=%E5%85%B3%E6%B3%A8").set(auth(customer.token)).expect(200);
+    expect(followRooms.body.rooms).toHaveLength(1);
+    expect(followRooms.body.rooms[0].isFollowed).toBe(true);
+
+    const tagRooms = await request(app).get("/api/mobile/live-rooms?tab=%E6%A0%87%E7%AD%BE&tag=%E7%8F%A0%E5%AE%9D").set(auth(customer.token)).expect(200);
+    expect(tagRooms.body.rooms).toHaveLength(1);
+    expect(tagRooms.body.rooms[0].tags).toContain("珠宝");
+
+    const unfollowed = await request(app).delete(`/api/mobile/follows/${host.user.id}`).set(auth(customer.token)).expect(200);
+    expect(unfollowed.body.message).toBe("已取消关注");
   });
 
   it("deduplicates ranking by user highest bid", async () => {

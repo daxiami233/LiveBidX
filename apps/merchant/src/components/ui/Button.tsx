@@ -6,11 +6,12 @@ type ButtonProps = {
   onClick?: () => void;
   type?: "button" | "submit";
   disabled?: boolean;
+  title?: string;
 };
 
-export function Button({ children, tone = "secondary", onClick, type = "button", disabled }: ButtonProps) {
+export function Button({ children, tone = "secondary", onClick, type = "button", disabled, title }: ButtonProps) {
   return (
-    <button className={`btn ${tone}`} onClick={onClick} type={type} disabled={disabled}>
+    <button className={`btn ${tone}`} onClick={onClick} type={type} disabled={disabled} title={title}>
       {children}
     </button>
   );

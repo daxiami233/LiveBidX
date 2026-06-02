@@ -19,7 +19,7 @@ type BackendUserSummary = {
 export type BackendOrderStatus = "PENDING_PAYMENT" | "PAID" | "SHIPPED" | "COMPLETED" | "CANCELLED";
 export type BackendProductStatus = "DRAFT" | "REVIEWING" | "ACTIVE" | "ARCHIVED";
 export type BackendAuctionStatus = "PENDING" | "RUNNING" | "ENDED" | "CANCELLED";
-export type BackendLiveStatus = "SCHEDULED" | "LIVE" | "ENDED";
+export type BackendLiveStatus = "SCHEDULED" | "LIVE" | "PAUSED" | "ENDED" | "CANCELLED";
 
 export type BackendBid = {
   id: string;
@@ -68,6 +68,7 @@ export type BackendProduct = {
   capPrice?: number | null;
   durationSec: number;
   autoExtendSec: number;
+  shippingFee: number;
   plannedAt?: string | null;
   estimate?: string | null;
   status: BackendProductStatus;
@@ -99,6 +100,12 @@ export type BackendLiveSession = {
   auctions?: BackendAuction[];
 };
 
+export type BackendLiveMetricPoint = {
+  time: string;
+  onlineCount: number;
+  bidderCount: number;
+};
+
 export type BackendOrder = {
   id: string;
   auctionId: string;
@@ -106,6 +113,7 @@ export type BackendOrder = {
   buyerId: string;
   addressId?: string | null;
   amount: number;
+  shippingFee: number;
   status: BackendOrderStatus;
   createdAt: string;
   updatedAt: string;
@@ -121,14 +129,27 @@ export type BackendOrder = {
 };
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? `${window.location.protocol}//${window.location.hostname}:3000/api`;
+const API_ASSET_BASE_URL = API_BASE_URL.replace(/\/api\/?$/, "");
 const AUTH_TOKEN_KEY = "livebidx.auth.token";
+
+export function resolveImageUrl(imageUrl?: string | null) {
+  const value = imageUrl?.trim();
+  if (!value || value.startsWith("data:") || value.startsWith("blob:") || /^https?:\/\//i.test(value)) return value ?? "";
+
+  try {
+    return new URL(value, `${API_ASSET_BASE_URL}/`).toString();
+  } catch {
+    return value;
+  }
+}
 
 async function request<T>(path: string, options: RequestInit = {}, auth = false) {
   const token = auth ? localStorage.getItem(AUTH_TOKEN_KEY) : null;
+  const isFormData = options.body instanceof FormData;
   const response = await fetch(`${API_BASE_URL}${path}`, {
     ...options,
     headers: {
-      "Content-Type": "application/json",
+      ...(isFormData ? {} : { "Content-Type": "application/json" }),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(options.headers ?? {})
     }
@@ -144,16 +165,30 @@ async function request<T>(path: string, options: RequestInit = {}, auth = false)
 }
 
 export function login(email: string, password: string) {
-  return request<AuthResponse>("/auth/login", {
+  return request<AuthResponse>("/auth/login/host", {
     method: "POST",
     body: JSON.stringify({ email, password })
   });
 }
 
-export function register(nickname: string, email: string, password: string) {
-  return request<AuthResponse>("/auth/register", {
+export function register(nickname: string, email: string, password: string, code: string) {
+  return request<AuthResponse>("/auth/register/host", {
     method: "POST",
-    body: JSON.stringify({ nickname, email, password, role: "HOST" })
+    body: JSON.stringify({ nickname, email, password, code })
+  });
+}
+
+export function sendVerificationCode(email: string, purpose: "REGISTER" | "RESET_PASSWORD") {
+  return request<{ message: string }>("/auth/verification-code", {
+    method: "POST",
+    body: JSON.stringify({ email, purpose })
+  });
+}
+
+export function resetPassword(email: string, code: string, password: string) {
+  return request<{ message: string }>("/auth/reset-password", {
+    method: "POST",
+    body: JSON.stringify({ email, code, password })
   });
 }
 
@@ -167,6 +202,70 @@ export function fetchCurrentUser(token: string) {
 
 export function fetchHostProducts() {
   return request<{ products: BackendProduct[] }>("/products/my", {}, true);
+}
+
+export function fetchMerchantBootstrap() {
+  return request<{
+    products: BackendProduct[];
+    lives: BackendLiveSession[];
+    orders: BackendOrder[];
+    auctions: BackendAuction[];
+  }>("/merchant/bootstrap", {}, true);
+}
+
+export async function streamMerchantInsights(
+  payload: { start: string; end: string },
+  onDelta: (text: string) => void,
+  onSummary?: (summary: unknown) => void,
+  signal?: AbortSignal
+) {
+  const token = localStorage.getItem(AUTH_TOKEN_KEY);
+  const response = await fetch(`${API_BASE_URL}/merchant/insights/stream`, {
+    method: "POST",
+    signal,
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    },
+    body: JSON.stringify(payload)
+  });
+
+  if (!response.ok || !response.body) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(typeof data.message === "string" ? data.message : "AI 洞察生成失败");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const handleEvent = (eventBlock: string) => {
+    const event = eventBlock.match(/^event:\s*(.+)$/m)?.[1]?.trim();
+    const rawData = eventBlock.match(/^data:\s*(.+)$/m)?.[1]?.trim();
+    if (event === "done") return true;
+    if (!rawData) return false;
+    const data = JSON.parse(rawData);
+    if (event === "delta") onDelta(String(data.text ?? ""));
+    if (event === "summary") onSummary?.(data);
+    return false;
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      if (buffer.trim()) handleEvent(buffer);
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const events = buffer.split("\n\n");
+    buffer = events.pop() ?? "";
+
+    for (const eventBlock of events) {
+      if (handleEvent(eventBlock)) {
+        await reader.cancel().catch(() => undefined);
+        return;
+      }
+    }
+  }
 }
 
 export function createProduct(payload: Record<string, unknown>) {
@@ -183,8 +282,17 @@ export function updateProduct(id: string, payload: Record<string, unknown>) {
   }, true);
 }
 
+export function uploadProductImage(file: File) {
+  const formData = new FormData();
+  formData.append("image", file);
+  return request<{ imageUrl: string }>("/uploads/images", {
+    method: "POST",
+    body: formData
+  }, true);
+}
+
 export function deleteProductById(id: string) {
-  return request<{ message?: string }>(`/products/${id}`, { method: "DELETE" }, true);
+  return request<{ product: BackendProduct; mode: "ARCHIVED" | "DELETED"; message?: string }>(`/products/${id}`, { method: "DELETE" }, true);
 }
 
 export function reviewProductById(id: string, approved: boolean) {
@@ -240,6 +348,10 @@ export function setCurrentLiveProduct(liveId: string, productId: string) {
     method: "POST",
     body: JSON.stringify({ productId })
   }, true);
+}
+
+export function fetchLiveMetrics(liveId: string) {
+  return request<{ points: BackendLiveMetricPoint[] }>(`/lives/${liveId}/metrics`, {}, true);
 }
 
 export function fetchHostAuctions() {

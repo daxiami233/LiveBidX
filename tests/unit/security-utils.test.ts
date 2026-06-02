@@ -1,10 +1,11 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import { env } from "../../backend/src/config/env.js";
 import { createToken, verifyToken } from "../../backend/src/utils/token.js";
 import { hashPassword, verifyPassword } from "../../backend/src/utils/password.js";
 
 function sign(encoded: string) {
-  return createHmac("sha256", process.env.AUTH_SECRET ?? "livebidx-dev-secret").update(encoded).digest("base64url");
+  return createHmac("sha256", env.authSecret).update(encoded).digest("base64url");
 }
 
 function tokenFromPayload(payload: Record<string, unknown>) {

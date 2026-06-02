@@ -1,6 +1,7 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { BarChart3, Gavel, UsersRound, WalletCards } from "lucide-react";
+import { fetchLiveMetrics, type BackendLiveMetricPoint } from "../../api/client";
 import { Button } from "../../components/ui/Button";
 import { MetricCard } from "../../components/ui/MetricCard";
 import { PageTitle } from "../../components/ui/PageTitle";
@@ -17,12 +18,20 @@ export function LiveReportPage({ liveSessions, products }: LiveReportPageProps) 
   const navigate = useNavigate();
   const { id } = useParams();
   const live = liveSessions.find((item) => item.id === id) ?? liveSessions.find((item) => item.status === "已结束") ?? null;
+  const [metricPoints, setMetricPoints] = useState<BackendLiveMetricPoint[]>([]);
   const liveProducts = useMemo(() => products.filter((item) => live?.productIds.includes(item.id)), [live, products]);
   const soldProducts = liveProducts.filter((item) => item.status === "已成交");
   const revenue = soldProducts.reduce((sum, item) => sum + item.currentPrice, 0);
   const orders = soldProducts.length;
-  const hasRevenueTrend = revenue > 0;
+  const totalBids = liveProducts.reduce((sum, item) => sum + item.bidCount, 0);
   const conversion = liveProducts.length ? `${Math.round((soldProducts.length / liveProducts.length) * 100)}%` : "--";
+
+  useEffect(() => {
+    if (!live?.id) return;
+    fetchLiveMetrics(live.id)
+      .then(({ points }) => setMetricPoints(points))
+      .catch(() => setMetricPoints([]));
+  }, [live?.id]);
 
   if (!live) {
     return (
@@ -57,27 +66,9 @@ export function LiveReportPage({ liveSessions, products }: LiveReportPageProps) 
         <div className="live-report-grid">
           <section className="panel">
             <div className="panel-head">
-              <h2>成交趋势</h2>
+              <h2>直播人数趋势</h2>
             </div>
-            {hasRevenueTrend ? (
-              <div className="chart-with-y-axis">
-                <div className="chart-y-axis">
-                  {["成交额", money(revenue), "0"].map((label) => (
-                    <span key={label}>{label}</span>
-                  ))}
-                </div>
-                <div className="chart-plot">
-                  <div className="empty-block table-empty">暂无成交趋势时间序列数据</div>
-                  <div className="chart-axis">
-                    {["开播", "30 分钟", "60 分钟", "90 分钟", "结束"].map((label) => (
-                      <span key={label}>{label}</span>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="chart-empty-none">无</div>
-            )}
+            <LivePeopleTrendChart points={metricPoints} fallbackOnline={live.onlineCount} fallbackBidders={liveProducts.filter((item) => item.bidCount > 0).length} />
           </section>
           <section className="panel live-report-insight">
             <div className="panel-head">
@@ -113,5 +104,59 @@ export function LiveReportPage({ liveSessions, products }: LiveReportPageProps) 
         </div>
       </div>
     </>
+  );
+}
+
+function LivePeopleTrendChart({ points, fallbackOnline, fallbackBidders }: { points: BackendLiveMetricPoint[]; fallbackOnline: number; fallbackBidders: number }) {
+  const normalized = points.length ? points : [
+    { time: new Date().toISOString(), onlineCount: fallbackOnline, bidderCount: fallbackBidders }
+  ];
+  const width = 640;
+  const height = 260;
+  const padding = { top: 20, right: 24, bottom: 42, left: 46 };
+  const maxValue = Math.max(2, ...normalized.flatMap((point) => [point.onlineCount, point.bidderCount]));
+  const yAxisValues = Array.from(new Set([maxValue, Math.ceil(maxValue / 2), 0]));
+  const x = (index: number) => padding.left + (normalized.length === 1 ? 0.5 : index / (normalized.length - 1)) * (width - padding.left - padding.right);
+  const y = (value: number) => padding.top + (1 - value / maxValue) * (height - padding.top - padding.bottom);
+  const pathFor = (key: "onlineCount" | "bidderCount") => normalized
+    .map((point, index) => `${index === 0 ? "M" : "L"} ${x(index).toFixed(1)} ${y(point[key]).toFixed(1)}`)
+    .join(" ");
+  const labels = normalized.filter((_, index) => index === 0 || index === normalized.length - 1 || index === Math.floor((normalized.length - 1) / 2));
+  const formatTime = (value: string) => {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  };
+
+  return (
+    <div className="people-trend-chart">
+      <div className="people-trend-legend">
+        <span className="online">在线人数</span>
+        <span className="bidders">参与竞拍人数</span>
+      </div>
+      <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label="在线人数和参与竞拍人数趋势">
+        {yAxisValues.map((value) => {
+          const lineY = y(value);
+          return (
+            <g key={value}>
+              <line x1={padding.left} y1={lineY} x2={width - padding.right} y2={lineY} />
+              <text x={padding.left - 10} y={lineY + 4}>{value}</text>
+            </g>
+          );
+        })}
+        <path className="online-line" d={pathFor("onlineCount")} />
+        <path className="bidder-line" d={pathFor("bidderCount")} />
+        {normalized.map((point, index) => (
+          <g key={`${point.time}-${index}`}>
+            <circle className="online-point" cx={x(index)} cy={y(point.onlineCount)} r="3.5" />
+            <circle className="bidder-point" cx={x(index)} cy={y(point.bidderCount)} r="3.5" />
+          </g>
+        ))}
+        {labels.map((point) => {
+          const index = normalized.indexOf(point);
+          return <text className="x-label" key={`label-${point.time}-${index}`} x={x(index)} y={height - 14}>{formatTime(point.time)}</text>;
+        })}
+      </svg>
+    </div>
   );
 }

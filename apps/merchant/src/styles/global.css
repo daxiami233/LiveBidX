@@ -237,10 +237,36 @@ a {
   outline: 0;
 }
 
+.auth-code-row button {
+  flex: 0 0 auto;
+  border: 1px solid #d3d8e4;
+  border-radius: 8px;
+  background: #ffffff;
+  color: var(--primary);
+  font-weight: 800;
+  padding: 8px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.auth-code-row button:disabled {
+  color: #96a0b5;
+  cursor: not-allowed;
+}
+
 .auth-submit {
   width: 100%;
   min-height: 46px;
   margin-top: 4px;
+}
+
+.auth-link {
+  border: 0;
+  background: transparent;
+  color: var(--primary);
+  font-weight: 800;
+  cursor: pointer;
+  text-align: center;
 }
 
 .auth-error {
@@ -734,6 +760,23 @@ td small {
 
 .metric-grid.four {
   grid-template-columns: repeat(4, minmax(180px, 1fr));
+}
+
+.order-metric-grid {
+  gap: 12px;
+}
+
+.order-metric-grid .metric-card {
+  padding: 18px 20px;
+}
+
+.order-metric-grid .metric-icon {
+  width: 52px;
+  height: 52px;
+}
+
+.order-metric-grid .metric-card strong {
+  font-size: clamp(16px, 1.25vw, 22px);
 }
 
 .metric-card {
@@ -1505,17 +1548,25 @@ td small {
 }
 
 .product-basic-grid {
-  align-items: end;
+  align-items: start;
   gap: 18px 24px;
 }
 
 .product-basic-grid .field {
-  align-self: stretch;
+  align-self: start;
+}
+
+.product-basic-grid .field:first-child {
+  align-self: start;
 }
 
 .product-basic-panel input,
 .product-basic-panel select {
   min-height: 46px;
+}
+
+.product-basic-panel select {
+  height: 46px;
 }
 
 .product-basic-panel textarea {
@@ -1532,6 +1583,11 @@ td small {
 
 .form-panel label b {
   color: #ff2f3f;
+}
+
+.form-panel label > b,
+.settings-panel label > b {
+  display: inline;
 }
 
 .form-grid {
@@ -1571,7 +1627,7 @@ td small {
 }
 
 .product-basic-panel .upload-box {
-  min-height: 118px;
+  min-height: 128px;
   align-content: center;
 }
 
@@ -1583,7 +1639,7 @@ td small {
 
 .upload-box img {
   width: 100%;
-  height: 118px;
+  height: 128px;
   object-fit: cover;
   border-radius: 6px;
 }
@@ -1649,6 +1705,16 @@ td small {
   padding: 18px;
   color: #ff2f3f;
   background: #fff1f2;
+  border-radius: 6px;
+  font-weight: 800;
+}
+
+.shipping-preview {
+  margin: 16px 0 14px;
+  padding: 12px 14px;
+  color: #344054;
+  background: #f6f8fb;
+  border: 1px solid #e5ebf4;
   border-radius: 6px;
   font-weight: 800;
 }
@@ -1969,6 +2035,37 @@ td small {
   margin-top: 18px;
   overflow: auto;
   padding-right: 4px;
+}
+
+.message-list {
+  max-height: min(520px, calc(100vh - 260px));
+}
+
+.message-list .comment-item,
+.comment-stream .comment-item {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  color: #526078;
+  background: #f7f9fd;
+  border-radius: 8px;
+}
+
+.message-list .comment-item strong,
+.comment-stream .comment-item strong {
+  color: #172033;
+}
+
+.message-list .comment-item p,
+.comment-stream .comment-item p {
+  margin: 0;
+  word-break: break-word;
+}
+
+.message-list .comment-item.system,
+.comment-stream .comment-item.system {
+  color: #1677ff;
+  background: #eef6ff;
 }
 
 .message-list span,
@@ -2853,6 +2950,204 @@ td small {
   min-height: 220px;
 }
 
+.trend-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 14px 0 12px;
+}
+
+.trend-summary-grid article {
+  display: grid;
+  gap: 6px;
+  padding: 14px;
+  border-radius: 10px;
+  background: #f8fbff;
+  border: 1px solid #dde8f5;
+}
+
+.trend-summary-grid article span {
+  color: #7a879b;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.trend-summary-grid article strong {
+  color: #1d2a3b;
+  font-size: 24px;
+  font-weight: 900;
+}
+
+.trend-summary-grid article em {
+  color: #8a95a8;
+  font-size: 12px;
+  font-style: normal;
+}
+
+.trend-summary-grid.people article strong {
+  font-size: 18px;
+}
+
+.trend-link-panel {
+  display: grid;
+  min-height: 292px;
+  align-content: center;
+  justify-items: start;
+  gap: 12px;
+  padding: 18px;
+  border: 1px solid #dde8f5;
+  border-radius: 12px;
+  background: #f8fbff;
+}
+
+.trend-link-panel svg {
+  color: #1677ff;
+}
+
+.trend-link-panel h3 {
+  margin: 0;
+  color: #1d2a3b;
+  font-size: 20px;
+}
+
+.trend-link-panel p {
+  max-width: 420px;
+  margin: 0;
+  color: #66748a;
+  line-height: 1.7;
+}
+
+.trend-link-panel button {
+  min-height: 38px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 6px;
+  background: #1677ff;
+  color: #fff;
+  font-weight: 800;
+}
+
+.chart-with-y-axis.compact {
+  min-height: 132px;
+}
+
+.mini-bar-summary {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+  align-items: end;
+  min-height: 132px;
+  margin-top: 8px;
+}
+
+.mini-bar-column {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+}
+
+.mini-bar-column span {
+  display: block;
+  width: 18px;
+  min-height: 18px;
+  border-radius: 999px 999px 4px 4px;
+  background: linear-gradient(180deg, #ff7b94, #ff244d);
+}
+
+.mini-bar-column em {
+  color: #7a879b;
+  font-size: 12px;
+  font-style: normal;
+}
+
+.people-trend-chart {
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.people-trend-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  color: #66748a;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.people-trend-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.people-trend-legend span::before {
+  width: 24px;
+  height: 3px;
+  border-radius: 999px;
+  content: "";
+}
+
+.people-trend-legend .online::before {
+  background: #1677ff;
+}
+
+.people-trend-legend .bidders::before {
+  background: #ff4d4f;
+}
+
+.people-trend-chart svg {
+  width: 100%;
+  min-height: 260px;
+  border: 1px solid #dde8f5;
+  border-radius: 12px;
+  background: #f8fbff;
+}
+
+.people-trend-chart line {
+  stroke: #dbe4f0;
+  stroke-width: 1;
+}
+
+.people-trend-chart text {
+  fill: #7a879b;
+  font-size: 12px;
+  font-weight: 700;
+  text-anchor: end;
+}
+
+.people-trend-chart .x-label {
+  text-anchor: middle;
+}
+
+.people-trend-chart path {
+  fill: none;
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.people-trend-chart .online-line {
+  stroke: #1677ff;
+}
+
+.people-trend-chart .bidder-line {
+  stroke: #ff4d4f;
+}
+
+.people-trend-chart circle {
+  stroke: #fff;
+  stroke-width: 2;
+}
+
+.people-trend-chart .online-point {
+  fill: #1677ff;
+}
+
+.people-trend-chart .bidder-point {
+  fill: #ff4d4f;
+}
+
 .chart-with-y-axis {
   display: grid;
   grid-template-columns: 58px minmax(0, 1fr);
@@ -3125,7 +3420,7 @@ td small {
 .analysis-insights {
   display: grid;
   grid-column: 1 / -1;
-  grid-template-columns: minmax(360px, 0.8fr) minmax(0, 1.2fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
 }
 
@@ -3157,6 +3452,14 @@ td small {
   font-weight: 800;
 }
 
+.ai-insight-head button:disabled,
+.dashboard-analysis-actions button:disabled {
+  color: #8a95a8;
+  background: #f3f6fb;
+  border-color: #dce5f1;
+  cursor: not-allowed;
+}
+
 .ai-insight-summary,
 .ai-insight-list article {
   padding: 18px;
@@ -3167,7 +3470,11 @@ td small {
 
 .ai-insight-summary {
   display: grid;
-  align-content: center;
+  align-content: start;
+  grid-column: 1 / -1;
+  min-height: 220px;
+  max-height: 320px;
+  overflow: auto;
 }
 
 .ai-insight-summary strong,
@@ -3182,6 +3489,8 @@ td small {
   margin: 0;
   color: #66748a;
   line-height: 1.7;
+  white-space: pre-line;
+  word-break: break-word;
 }
 
 .ai-insight-list {
@@ -3193,6 +3502,36 @@ td small {
 .ai-insight-list article {
   display: grid;
   align-content: start;
+}
+
+.black-line svg line {
+  stroke: #d4dbe6;
+  stroke-width: 1;
+}
+
+.black-line svg text {
+  fill: #7c8798;
+  font-size: 11px;
+}
+
+.black-line .online-line,
+.black-line .bidder-line {
+  fill: none;
+  stroke: #111111;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.black-line .bidder-line {
+  stroke-dasharray: 5 4;
+}
+
+.black-line .online-point,
+.black-line .bidder-point {
+  fill: #111111;
+  stroke: #ffffff;
+  stroke-width: 1.2;
 }
 
 /* Live management page */
@@ -3647,6 +3986,10 @@ td small {
 .live-editor-field b {
   color: #172033;
   font-size: 14px;
+}
+
+.required-mark {
+  color: #ff2f3f;
 }
 
 .live-editor-form-grid input {
@@ -4973,6 +5316,10 @@ td small {
 
 .console-comments {
   grid-template-rows: auto minmax(120px, 1fr) auto;
+}
+
+.console-comments .comment-stream {
+  max-height: min(320px, calc(100vh - 520px));
 }
 
 .console-comments .console-empty-block {

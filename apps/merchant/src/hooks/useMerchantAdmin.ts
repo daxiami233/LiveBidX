@@ -11,12 +11,11 @@ import {
   endAuctionById,
   endLiveById,
   extendAuctionById,
-  fetchHostAuctions,
-  fetchHostLives,
+  fetchMerchantBootstrap,
   fetchHostOrders,
-  fetchHostProducts,
   reviewProductById,
   removeProductFromLiveSession,
+  resolveImageUrl,
   setCurrentLiveProduct,
   shipOrderById,
   startLiveById,
@@ -30,7 +29,7 @@ import {
 import { createMerchantSocket } from "../api/realtime";
 import type { BidRecord, CommentRecord, ConfirmState, LiveForm, LiveSession, ModalName, Notice, Order, PaymentStatus, Product, ProductForm, OrderStatus } from "../types/merchant";
 
-const DEFAULT_PRODUCT_IMAGE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='600' height='600' viewBox='0 0 600 600'%3E%3Crect width='600' height='600' fill='%23eef3fa'/%3E%3Cpath d='M180 360l86-94 68 70 42-46 44 70H180z' fill='%23c4d0e0'/%3E%3Ccircle cx='390' cy='210' r='36' fill='%23d8e0ec'/%3E%3C/svg%3E";
+const DEFAULT_PRODUCT_IMAGE = resolveImageUrl("/uploads/system/default-product.svg");
 const AUTH_TOKEN_KEY = "livebidx.auth.token";
 
 type SocketCallback = (response: { ok: boolean; message?: string }) => void;
@@ -56,6 +55,12 @@ function remainingText(auction?: BackendAuction) {
   return secondsToClock((new Date(auction.endTime).getTime() - Date.now()) / 1000);
 }
 
+function displayableImageUrl(imageUrl?: string | null) {
+  const value = imageUrl?.trim();
+  if (!value || value.startsWith("blob:") || value.startsWith("data:")) return DEFAULT_PRODUCT_IMAGE;
+  return resolveImageUrl(value);
+}
+
 function auctionProgress(auction?: BackendAuction) {
   if (!auction?.startTime || !auction.endTime || auction.status !== "RUNNING") return auction?.status === "ENDED" ? 100 : 0;
   const start = new Date(auction.startTime).getTime();
@@ -66,7 +71,9 @@ function auctionProgress(auction?: BackendAuction) {
 
 function liveStatus(status: BackendLiveSession["status"]): LiveSession["status"] {
   if (status === "LIVE") return "直播中";
+  if (status === "PAUSED") return "等待恢复";
   if (status === "ENDED") return "已结束";
+  if (status === "CANCELLED") return "已取消";
   return "待开播";
 }
 
@@ -79,6 +86,7 @@ function orderStatus(status: BackendOrder["status"]): OrderStatus {
 }
 
 function paymentStatus(status: BackendOrder["status"]): PaymentStatus {
+  if (status === "CANCELLED") return "已取消";
   return status === "PAID" || status === "SHIPPED" || status === "COMPLETED" ? "已支付" : "待支付";
 }
 
@@ -112,7 +120,7 @@ function toLiveSession(live: BackendLiveSession): LiveSession {
     productIds,
     currentProductId: live.currentProductId ?? undefined,
     activeAuctionProductId: live.activeAuctionProductId ?? undefined,
-    coverImage: live.coverImage ?? live.products?.[0]?.product.imageUrl ?? DEFAULT_PRODUCT_IMAGE,
+    coverImage: displayableImageUrl(live.coverImage ?? live.products?.[0]?.product.imageUrl),
     tags: live.tags,
     networkStatus: live.networkStatus === "异常" ? "异常" : live.networkStatus === "一般" ? "一般" : "良好",
     streamStatus: live.streamStatus === "异常" ? "异常" : live.streamStatus === "正常" ? "正常" : "未推流"
@@ -141,7 +149,7 @@ function toProduct(product: BackendProduct, lives: BackendLiveSession[], auction
     id: product.id,
     title: product.title,
     category: product.category,
-    image: product.imageUrl || DEFAULT_PRODUCT_IMAGE,
+    image: displayableImageUrl(product.imageUrl),
     description: product.description ?? "",
     startPrice: product.startPrice,
     increment: product.minIncrement,
@@ -150,6 +158,7 @@ function toProduct(product: BackendProduct, lives: BackendLiveSession[], auction
     bidCount: runningAuction?.bidCount ?? latestAuction?.bidCount ?? product.auctions?.[0]?.bidCount ?? 0,
     duration: Math.max(1, Math.round(product.durationSec / 60)),
     autoExtend: product.autoExtendSec,
+    shippingFee: product.shippingFee,
     plannedTime: formatDateTime(product.plannedAt),
     remaining: runningAuction ? remainingText(runningAuction) : `${Math.max(1, Math.round(product.durationSec / 60))}分钟`,
     progress: auctionProgress(runningAuction ?? latestAuction),
@@ -161,22 +170,25 @@ function toProduct(product: BackendProduct, lives: BackendLiveSession[], auction
 }
 
 function toOrder(order: BackendOrder): Order {
+  const shippingFee = Math.max(0, order.shippingFee ?? 0);
   return {
     id: order.id,
     productId: order.productId,
     productTitle: order.product?.title ?? order.productId,
-    productImage: order.product?.imageUrl ?? DEFAULT_PRODUCT_IMAGE,
+    productImage: displayableImageUrl(order.product?.imageUrl),
     buyer: order.auction?.highestBidder?.nickname ?? order.buyerId,
     phone: order.address?.phone ?? "--",
     addressName: order.address?.name,
     addressPhone: order.address?.phone,
     addressDetail: order.address?.detail,
     amount: order.amount,
+    bidAmount: Math.max(0, order.amount - shippingFee),
+    shippingFee,
     liveSession: order.auction?.liveSession?.title ?? order.auctionId,
     createdAt: formatDateTime(order.createdAt),
     paymentStatus: paymentStatus(order.status),
     status: orderStatus(order.status),
-      countdown: order.status === "PENDING_PAYMENT" ? "待支付" : undefined
+    countdown: order.status === "PENDING_PAYMENT" ? "待支付" : undefined
   };
 }
 
@@ -191,11 +203,19 @@ function productPayload(form: ProductForm) {
     capPrice: Number(form.capPrice),
     durationSec: Math.max(1, Number(form.duration)) * 60,
     autoExtendSec: Number(form.autoExtend || 15),
-    plannedAt: form.plannedTime || undefined
+    shipping: form.shipping,
+    shippingFee: form.shipping === "包邮" ? 0 : Number(form.shippingFee)
   };
 }
 
-export function useMerchantAdmin() {
+function tagsFromForm(value: string) {
+  return value
+    .split(/[，,]/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+export function useMerchantAdmin(enabled = true, currentPath = "") {
   const socketRef = useRef<ReturnType<typeof createMerchantSocket> | null>(null);
   const [products, setProducts] = useState<Product[]>([]);
   const [orders, setOrders] = useState<ReturnType<typeof toOrder>[]>([]);
@@ -209,42 +229,271 @@ export function useMerchantAdmin() {
   const [modalProduct, setModalProduct] = useState<Product | null>(null);
   const [modalOrderId, setModalOrderId] = useState<string | null>(null);
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
+  const [pendingAction, setPendingAction] = useState<string | null>(null);
+  const backendProductsRef = useRef<BackendProduct[]>([]);
+  const backendLivesRef = useRef<BackendLiveSession[]>([]);
+  const backendAuctionsRef = useRef<BackendAuction[]>([]);
+  const backendOrdersRef = useRef<BackendOrder[]>([]);
+  const optimisticTempIdRef = useRef(0);
+  const stateGenerationRef = useRef(0);
+
+  const primaryResource = currentPath.startsWith("/orders")
+    ? "orders"
+    : currentPath.startsWith("/live")
+      ? "lives"
+      : currentPath.startsWith("/auction/products")
+        ? "products"
+        : "dashboard";
+
+  function nextTempId(prefix: string) {
+    optimisticTempIdRef.current += 1;
+    return `${prefix}:${Date.now()}:${optimisticTempIdRef.current}`;
+  }
+
+  function getCurrentHostId() {
+    const saved = localStorage.getItem("livebidx.auth.user");
+    if (!saved) return "";
+    try {
+      const parsed = JSON.parse(saved) as { id?: string };
+      return String(parsed.id ?? "");
+    } catch {
+      return "";
+    }
+  }
+
+  function commitBackendState(nextProducts = backendProductsRef.current, nextLives = backendLivesRef.current, nextAuctions = backendAuctionsRef.current) {
+    commitBackendStateWithOrders(nextProducts, nextLives, nextAuctions, backendOrdersRef.current);
+  }
+
+  function commitBackendStateWithOrders(
+    nextProducts = backendProductsRef.current,
+    nextLives = backendLivesRef.current,
+    nextAuctions = backendAuctionsRef.current,
+    nextOrders = backendOrdersRef.current
+  ) {
+    backendProductsRef.current = nextProducts;
+    backendLivesRef.current = nextLives;
+    backendAuctionsRef.current = nextAuctions;
+    backendOrdersRef.current = nextOrders;
+    setAuctions(nextAuctions);
+    setLiveSessions(nextLives.map(toLiveSession));
+    setProducts(nextProducts.map((product) => toProduct(product, nextLives, nextAuctions)));
+    setOrders(nextOrders.map(toOrder));
+    setBidRecords(nextAuctions.flatMap((auction) =>
+      (auction.bids ?? []).map((bid): BidRecord => ({
+        id: bid.id,
+        productId: auction.productId,
+        user: bid.user?.nickname ?? bid.userId,
+        amount: bid.amount,
+        time: formatDateTime(bid.createdAt).slice(11),
+        status: auction.highestBidderId === bid.userId ? "领先" : "被超越"
+      }))
+    ));
+  }
+
+  function newerByUpdatedAt<T extends { id: string; updatedAt?: string; createdAt?: string }>(incoming: T, current?: T) {
+    if (!current) return incoming;
+    const incomingTime = new Date(incoming.updatedAt ?? incoming.createdAt ?? 0).getTime();
+    const currentTime = new Date(current.updatedAt ?? current.createdAt ?? 0).getTime();
+    return incomingTime >= currentTime ? incoming : current;
+  }
+
+  function latestRecords<T extends { id: string; updatedAt?: string; createdAt?: string }>(incoming: T[], current: T[]) {
+    const currentById = new Map(current.map((item) => [item.id, item]));
+    return incoming.map((item) => newerByUpdatedAt(item, currentById.get(item.id)));
+  }
+
+  function mergeBackendProduct(product: BackendProduct) {
+    const exists = backendProductsRef.current.some((item) => item.id === product.id);
+    const nextProducts = exists
+      ? backendProductsRef.current.map((item) => (item.id === product.id ? product : item))
+      : [product, ...backendProductsRef.current];
+    commitBackendState(nextProducts);
+  }
+
+  function removeBackendProduct(productId: string) {
+    commitBackendState(backendProductsRef.current.filter((item) => item.id !== productId));
+  }
+
+  function mergeBackendLive(live: BackendLiveSession) {
+    const exists = backendLivesRef.current.some((item) => item.id === live.id);
+    const nextLives = exists
+      ? backendLivesRef.current.map((item) => (item.id === live.id ? newerByUpdatedAt(live, item) : item))
+      : [live, ...backendLivesRef.current];
+    commitBackendState(undefined, nextLives);
+  }
+
+  function mergeBackendAuction(auction: BackendAuction) {
+    const exists = backendAuctionsRef.current.some((item) => item.id === auction.id);
+    const nextAuctions = exists
+      ? backendAuctionsRef.current.map((item) => (item.id === auction.id ? newerByUpdatedAt(auction, item) : item))
+      : [auction, ...backendAuctionsRef.current];
+    commitBackendState(undefined, undefined, nextAuctions);
+  }
+
+  function mergeBackendOrder(order: BackendOrder) {
+    const exists = backendOrdersRef.current.some((item) => item.id === order.id);
+    const nextOrders = exists
+      ? backendOrdersRef.current.map((item) => (item.id === order.id ? newerByUpdatedAt(order, item) : item))
+      : [order, ...backendOrdersRef.current];
+    commitBackendStateWithOrders(undefined, undefined, undefined, nextOrders);
+  }
+
+  function restoreBackendState(snapshot: { products?: BackendProduct[]; lives?: BackendLiveSession[]; auctions?: BackendAuction[]; orders?: BackendOrder[] }) {
+    commitBackendStateWithOrders(
+      snapshot.products ?? backendProductsRef.current,
+      snapshot.lives ?? backendLivesRef.current,
+      snapshot.auctions ?? backendAuctionsRef.current,
+      snapshot.orders ?? backendOrdersRef.current
+    );
+  }
+
+  function snapshotBackendState() {
+    return {
+      products: [...backendProductsRef.current],
+      lives: [...backendLivesRef.current],
+      auctions: [...backendAuctionsRef.current],
+      orders: [...backendOrdersRef.current]
+    };
+  }
+
+  function productFromFormSnapshot(id: string, form: ProductForm, previous?: BackendProduct): BackendProduct {
+    const payload = productPayload(form);
+    const now = new Date().toISOString();
+    return {
+      id,
+      hostId: previous?.hostId ?? getCurrentHostId(),
+      title: String(payload.title),
+      category: String(payload.category),
+      imageUrl: String(payload.imageUrl),
+      description: String(payload.description || "") || null,
+      startPrice: Number(payload.startPrice),
+      deposit: previous?.deposit ?? 0,
+      minIncrement: Number(payload.minIncrement),
+      capPrice: Number(payload.capPrice),
+      durationSec: Number(payload.durationSec),
+      autoExtendSec: Number(payload.autoExtendSec),
+      shippingFee: Number(payload.shippingFee),
+      plannedAt: previous?.plannedAt ?? null,
+      estimate: previous?.estimate ?? null,
+      status: previous?.status ?? "DRAFT",
+      createdAt: previous?.createdAt ?? now,
+      updatedAt: now,
+      liveItems: previous?.liveItems,
+      auctions: previous?.auctions
+    };
+  }
+
+  function liveFromFormSnapshot(id: string, form: LiveForm, productIds: string[], previous?: BackendLiveSession): BackendLiveSession {
+    const now = new Date().toISOString();
+    const productsById = new Map(backendProductsRef.current.map((product) => [product.id, product]));
+    return {
+      id,
+      hostId: previous?.hostId ?? getCurrentHostId(),
+      title: form.title.trim(),
+      roomId: form.roomId.trim() || previous?.roomId || "生成中",
+      status: previous?.status ?? "SCHEDULED",
+      scheduledAt: form.scheduledAt,
+      startedAt: previous?.startedAt ?? null,
+      endedAt: previous?.endedAt ?? null,
+      coverImage: previous?.coverImage ?? null,
+      tags: tagsFromForm(form.tags),
+      onlineCount: previous?.onlineCount ?? 0,
+      networkStatus: previous?.networkStatus ?? "良好",
+      streamStatus: previous?.streamStatus ?? "未推流",
+      currentProductId: previous?.currentProductId ?? productIds[0] ?? null,
+      activeAuctionProductId: previous?.activeAuctionProductId ?? null,
+      createdAt: previous?.createdAt ?? now,
+      updatedAt: now,
+      products: productIds.map((productId, index) => {
+        const product = productsById.get(productId);
+        return {
+          productId,
+          sortOrder: index,
+          product: product ?? productFromFormSnapshot(productId, {
+            title: "加载中",
+            category: "",
+            image: DEFAULT_PRODUCT_IMAGE,
+            description: "",
+            startPrice: "1",
+            increment: "1",
+            capPrice: "2",
+            duration: "5",
+            autoExtend: "15",
+            shipping: "包邮",
+            shippingFee: "0"
+          })
+        };
+      }),
+      auctions: previous?.auctions ?? []
+    };
+  }
 
   function notify(text: string, tone: Notice["tone"] = "success") {
     setNotice({ id: Date.now(), text, tone });
   }
 
   const refreshData = useCallback(async () => {
+    const generation = ++stateGenerationRef.current;
     try {
-      const [productData, liveData, orderData, auctionData] = await Promise.all([fetchHostProducts(), fetchHostLives(), fetchHostOrders(), fetchHostAuctions()]);
-      const nextLives = liveData.lives.map(toLiveSession);
-      const nextProducts = productData.products.map((product) => toProduct(product, liveData.lives, auctionData.auctions));
-      const nextBidRecords = auctionData.auctions.flatMap((auction) =>
-        (auction.bids ?? []).map((bid): BidRecord => ({
-          id: bid.id,
-          productId: auction.productId,
-          user: bid.user?.nickname ?? bid.userId,
-          amount: bid.amount,
-          time: formatDateTime(bid.createdAt).slice(11),
-          status: auction.highestBidderId === bid.userId ? "领先" : "被超越"
-        }))
-      );
-
-      setAuctions(auctionData.auctions);
-      setLiveSessions(nextLives);
-      setProducts(nextProducts);
-      setOrders(orderData.orders.map(toOrder));
-      setBidRecords(nextBidRecords);
+      const { products, lives, orders, auctions } = await fetchMerchantBootstrap();
+      if (generation !== stateGenerationRef.current) return;
+      commitBackendStateWithOrders(products, lives, auctions, orders);
     } catch (error) {
       notify(error instanceof Error ? error.message : "加载数据库数据失败", "danger");
     }
   }, []);
 
-  useEffect(() => {
-    refreshData();
-  }, [refreshData]);
+  const refreshInitialData = useCallback(async () => {
+    const generation = ++stateGenerationRef.current;
+    try {
+      if (primaryResource === "orders") {
+        const orderData = await fetchHostOrders();
+        if (generation !== stateGenerationRef.current) return;
+        commitBackendStateWithOrders(undefined, undefined, undefined, orderData.orders);
+      } else if (primaryResource === "lives") {
+        const { lives, products, auctions, orders } = await fetchMerchantBootstrap();
+        if (generation !== stateGenerationRef.current) return;
+        commitBackendStateWithOrders(products, lives, auctions, orders);
+      } else {
+        const { products, lives, auctions, orders } = await fetchMerchantBootstrap();
+        if (generation !== stateGenerationRef.current) return;
+        commitBackendStateWithOrders(products, lives, auctions, orders);
+      }
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "加载数据库数据失败", "danger");
+    }
+  }, [primaryResource, refreshData]);
+
+  async function refreshDataNow() {
+    const generation = ++stateGenerationRef.current;
+    const { products, lives, orders, auctions } = await fetchMerchantBootstrap();
+    if (generation !== stateGenerationRef.current) return;
+    commitBackendStateWithOrders(products, lives, auctions, orders);
+  }
+
+  async function refreshOrders() {
+    const orderData = await fetchHostOrders();
+    commitBackendStateWithOrders(
+      backendProductsRef.current,
+      backendLivesRef.current,
+      backendAuctionsRef.current,
+      orderData.orders
+    );
+  }
 
   useEffect(() => {
+    if (!enabled) return;
+    refreshInitialData();
+  }, [enabled, refreshInitialData]);
+
+  useEffect(() => {
+    if (!enabled) {
+      socketRef.current?.disconnect();
+      socketRef.current = null;
+      return;
+    }
+
     const disconnect = () => {
       socketRef.current?.disconnect();
       socketRef.current = null;
@@ -260,27 +509,35 @@ export function useMerchantAdmin() {
       socket.on("connect", () => {
         socket.emit("join_host_dashboard", {}, () => undefined);
       });
-      socket.on("live_sessions", () => {
-        refreshData();
+      socket.on("live_sessions", ({ lives }: { lives?: BackendLiveSession[] }) => {
+        if (!lives) return;
+        commitBackendState(undefined, latestRecords(lives, backendLivesRef.current));
       });
-      socket.on("live_session_state", () => {
-        refreshData();
+      socket.on("live_session_state", ({ live }: { live?: BackendLiveSession }) => {
+        if (live) mergeBackendLive(live);
       });
-      socket.on("auction_state", () => {
-        refreshData();
+      socket.on("auction_state", ({ auction }: { auction?: BackendAuction }) => {
+        if (auction) mergeBackendAuction(auction);
       });
-      socket.on("auction_extended", () => {
-        refreshData();
+      socket.on("auction_extended", ({ auction }: { auction?: BackendAuction }) => {
+        if (auction) mergeBackendAuction(auction);
       });
-      socket.on("bid_update", () => {
-        refreshData();
+      socket.on("bid_update", ({ auction }: { auction?: BackendAuction }) => {
+        if (auction) mergeBackendAuction(auction);
       });
-      socket.on("auction_ended", () => {
-        refreshData();
+      socket.on("auction_ended", ({ auction, live }: { auction?: BackendAuction; live?: BackendLiveSession }) => {
+        if (auction) mergeBackendAuction(auction);
+        if (live) mergeBackendLive(live);
+        if (auction?.order) {
+          refreshOrders().catch((error) => {
+            notify(error instanceof Error ? error.message : "订单数据刷新失败", "danger");
+          });
+        }
       });
       socket.on("viewer_count_update", ({ liveSessionId, viewerCount }: { auctionId?: string; liveSessionId?: string; viewerCount: number }) => {
         if (!liveSessionId) return;
-        setLiveSessions((current) => current.map((live) => live.id === liveSessionId ? { ...live, onlineCount: viewerCount } : live));
+        const nextLives = backendLivesRef.current.map((live) => live.id === liveSessionId ? { ...live, onlineCount: viewerCount } : live);
+        commitBackendState(undefined, nextLives);
       });
       socket.on("chat_message", ({ message }: { message: { id: string; nickname: string; content: string; role?: string } }) => {
         setComments((current) => current.some((item) => item.id === message.id) ? current : [
@@ -308,9 +565,9 @@ export function useMerchantAdmin() {
       window.removeEventListener("livebidx-auth-changed", connect);
       disconnect();
     };
-  }, [refreshData]);
+  }, [enabled, refreshData]);
 
-  const activeLive = useMemo(() => liveSessions.find((item) => item.status === "直播中") ?? null, [liveSessions]);
+  const activeLive = useMemo(() => liveSessions.find((item) => item.status === "直播中") ?? liveSessions.find((item) => item.status === "等待恢复") ?? null, [liveSessions]);
   const currentLive = activeLive ?? liveSessions.find((item) => item.status === "待开播") ?? liveSessions[0] ?? null;
   const activeAuctionProduct = useMemo(() => {
     if (!activeLive?.activeAuctionProductId) return null;
@@ -354,6 +611,16 @@ export function useMerchantAdmin() {
     action?.();
   }
 
+  async function runPendingAction<T>(actionId: string, task: () => Promise<T>) {
+    if (pendingAction) throw new Error("当前操作正在处理中，请稍后");
+    setPendingAction(actionId);
+    try {
+      return await task();
+    } finally {
+      setPendingAction((current) => (current === actionId ? null : current));
+    }
+  }
+
   function openModal(name: ModalName, product?: Product, orderId?: string) {
     setModal(name);
     setModalProduct(product ?? null);
@@ -374,8 +641,12 @@ export function useMerchantAdmin() {
     const title = form.title.trim();
     if (!title || !form.scheduledAt.trim()) {
       notify("请填写直播标题和计划开播时间", "warning");
-      return false;
+      return false as const;
     }
+
+    const actionId = id ? `save-live:${id}` : "save-live:new";
+    const snapshot = snapshotBackendState();
+    let savedLiveId = id ?? "";
 
     try {
       const payload = {
@@ -385,21 +656,25 @@ export function useMerchantAdmin() {
         roomId: form.roomId.trim() || undefined,
         productIds
       };
-      if (id) await updateLive(id, payload);
-      else await createLiveRequest(payload);
-      await refreshData();
-      notify(id ? "直播信息已保存" : "直播已创建，拍品队列已绑定");
-      return true;
+      await runPendingAction(actionId, async () => {
+        const result = id ? await updateLive(id, payload) : await createLiveRequest(payload);
+        savedLiveId = result.live.id;
+        mergeBackendLive(result.live);
+        await refreshDataNow();
+        notify(id ? "直播信息已保存" : "直播已创建，拍品队列已绑定");
+      });
+      return savedLiveId;
     } catch (error) {
+      restoreBackendState(snapshot);
       notify(error instanceof Error ? error.message : "保存直播失败", "danger");
-      return false;
+      return false as const;
     }
   }
 
   function deleteLive(id: string) {
     const live = liveSessions.find((item) => item.id === id);
     if (!live) return;
-    if (live.status === "直播中") {
+    if (live.status === "直播中" || live.status === "等待恢复") {
       notify("直播中场次不能删除，请先结束直播", "danger");
       return;
     }
@@ -410,31 +685,50 @@ export function useMerchantAdmin() {
       tone: "danger",
       confirmText: "确认删除",
       onConfirm: async () => {
+        const snapshot = snapshotBackendState();
         try {
-          await deleteLiveById(id);
-          await refreshData();
-          notify("直播已删除", "warning");
+          commitBackendStateWithOrders(snapshot.products, snapshot.lives.filter((item) => item.id !== id), snapshot.auctions, snapshot.orders);
+          await runPendingAction(`delete-live:${id}`, async () => {
+            await deleteLiveById(id);
+            await refreshDataNow();
+            notify("直播已删除", "warning");
+          });
         } catch (error) {
+          restoreBackendState(snapshot);
           notify(error instanceof Error ? error.message : "删除直播失败", "danger");
         }
       }
     });
   }
 
-  function startLive(liveId?: string) {
-    const targetLive = liveSessions.find((item) => item.id === liveId) ?? currentLive;
+  function startLive(liveId?: string, onStarted?: () => void) {
+    const targetLive = liveId
+      ? liveSessions.find((item) => item.id === liveId) ?? backendLivesRef.current.find((item) => item.id === liveId)
+      : currentLive;
     if (!targetLive) return false;
+    const backendLive = backendLivesRef.current.find((item) => item.id === targetLive.id);
+
+    if (liveId && !backendLive) {
+      notify("直播场次已更新，请重新打开页面后再开始", "warning");
+      return false;
+    }
 
     requestConfirm({
       title: "开始直播",
       message: "开始后将显示直播画面、拍品队列、评论区和实时出价。离开控制台不会结束直播。",
       confirmText: "开始直播",
       onConfirm: async () => {
+        const snapshot = snapshotBackendState();
         try {
-          await startLiveById(targetLive.id);
-          await refreshData();
-          notify("直播已开始，控制台已进入实时模式");
+          await runPendingAction(`start-live:${targetLive.id}`, async () => {
+            const result = await startLiveById(targetLive.id);
+            mergeBackendLive(result.live);
+            await refreshDataNow();
+            notify("直播已开始，控制台已进入实时模式");
+            onStarted?.();
+          });
         } catch (error) {
+          restoreBackendState(snapshot);
           notify(error instanceof Error ? error.message : "开始直播失败", "danger");
         }
       }
@@ -444,22 +738,27 @@ export function useMerchantAdmin() {
 
   function endLive(liveId?: string) {
     const live = liveSessions.find((item) => item.id === liveId) ?? activeLive;
-    if (!live || live.status !== "直播中") {
+    if (!live || (live.status !== "直播中" && live.status !== "等待恢复")) {
       notify("当前没有正在进行的直播", "warning");
       return false;
     }
 
     requestConfirm({
       title: "结束直播",
-      message: "结束后直播画面、评论和出价会停止，场次进入已结束。",
+        message: "结束后直播画面、评论和出价会停止，场次进入已结束。",
       tone: "danger",
       confirmText: "确认结束",
       onConfirm: async () => {
+        const snapshot = snapshotBackendState();
         try {
-          await endLiveById(live.id);
-          await refreshData();
-          notify("直播已结束，当前场次已进入数据复盘");
+          await runPendingAction(`end-live:${live.id}`, async () => {
+            const result = await endLiveById(live.id);
+            mergeBackendLive(result.live);
+            await refreshDataNow();
+            notify("直播已结束，当前场次已进入数据复盘");
+          });
         } catch (error) {
+          restoreBackendState(snapshot);
           notify(error instanceof Error ? error.message : "结束直播失败", "danger");
         }
       }
@@ -481,10 +780,16 @@ export function useMerchantAdmin() {
       return false;
     }
 
-    setCurrentLiveProduct(activeLive.id, id)
-      .then(refreshData)
-      .then(() => notify("已切换为当前讲解商品"))
-      .catch((error) => notify(error instanceof Error ? error.message : "切换讲解商品失败", "danger"));
+    const snapshot = snapshotBackendState();
+    runPendingAction(`select-product:${id}`, async () => {
+      const result = await setCurrentLiveProduct(activeLive.id, id);
+      mergeBackendLive(result.live);
+      await refreshDataNow();
+      notify("已切换为当前讲解商品");
+    }).catch((error) => {
+      restoreBackendState(snapshot);
+      notify(error instanceof Error ? error.message : "切换讲解商品失败", "danger");
+    });
     return true;
   }
 
@@ -506,10 +811,16 @@ export function useMerchantAdmin() {
       return false;
     }
 
-    createAuction(id, activeLive.id, (products.find((item) => item.id === id)?.duration ?? 5) * 60)
-      .then(refreshData)
-      .then(() => notify("竞拍已开始，直播间已广播当前拍品"))
-      .catch((error) => notify(error instanceof Error ? error.message : "开始竞拍失败", "danger"));
+    const snapshot = snapshotBackendState();
+    runPendingAction(`start-auction:${id}`, async () => {
+      const result = await createAuction(id, activeLive.id, (products.find((item) => item.id === id)?.duration ?? 5) * 60);
+      mergeBackendAuction(result.auction);
+      await refreshDataNow();
+      notify("竞拍已开始，直播间已广播当前拍品");
+    }).catch((error) => {
+      restoreBackendState(snapshot);
+      notify(error instanceof Error ? error.message : "开始竞拍失败", "danger");
+    });
     return true;
   }
 
@@ -526,11 +837,19 @@ export function useMerchantAdmin() {
       tone: "danger",
       confirmText: "删除",
       onConfirm: async () => {
+        const snapshot = snapshotBackendState();
         try {
-          await deleteProductById(id);
-          await refreshData();
-          notify("商品已删除或下架", "warning");
+          removeBackendProduct(id);
+          await runPendingAction(`delete-product:${id}`, async () => {
+            const result = await deleteProductById(id);
+            if ("product" in result && result.product && result.mode === "ARCHIVED") {
+              mergeBackendProduct(result.product);
+            }
+            await refreshDataNow();
+            notify("商品已删除或下架", "warning");
+          });
         } catch (error) {
+          restoreBackendState(snapshot);
           notify(error instanceof Error ? error.message : "删除商品失败", "danger");
         }
       }
@@ -538,10 +857,18 @@ export function useMerchantAdmin() {
   }
 
   function reviewProduct(id: string, approved: boolean) {
-    reviewProductById(id, approved)
-      .then(refreshData)
-      .then(() => notify(approved ? "审核通过，商品已进入待上架状态" : "已驳回商品审核", approved ? "success" : "warning"))
-      .catch((error) => notify(error instanceof Error ? error.message : "审核商品失败", "danger"));
+    const snapshot = snapshotBackendState();
+    const product = backendProductsRef.current.find((item) => item.id === id);
+    if (product) mergeBackendProduct({ ...product, status: approved ? "DRAFT" : "ARCHIVED", updatedAt: new Date().toISOString() });
+    runPendingAction(`review-product:${id}`, async () => {
+      const result = await reviewProductById(id, approved);
+      mergeBackendProduct(result.product);
+      await refreshDataNow();
+      notify(approved ? "审核通过，商品已进入待上架状态" : "已驳回商品审核", approved ? "success" : "warning");
+    }).catch((error) => {
+      restoreBackendState(snapshot);
+      notify(error instanceof Error ? error.message : "审核商品失败", "danger");
+    });
   }
 
   async function saveProduct(form: ProductForm, productId?: string) {
@@ -550,7 +877,7 @@ export function useMerchantAdmin() {
     const capPrice = Number(form.capPrice);
     const duration = Number(form.duration);
     const autoExtend = Number(form.autoExtend);
-    const stock = Number(form.stock);
+    const shippingFee = Number(form.shippingFee);
 
     if (!form.title.trim()) return notify("商品标题不能为空", "danger"), false;
     if (!form.category) return notify("商品类目不能为空", "danger"), false;
@@ -560,15 +887,24 @@ export function useMerchantAdmin() {
     if (Number.isNaN(capPrice) || capPrice <= startPrice) return notify("封顶价必须大于起拍价", "danger"), false;
     if (Number.isNaN(duration) || duration <= 0) return notify("竞拍时长必须大于 0", "danger"), false;
     if (![10, 20, 30].includes(autoExtend)) return notify("自动延时只能选择 10 / 20 / 30 秒", "danger"), false;
-    if (Number.isNaN(stock) || stock < 0) return notify("库存数量不合法", "danger"), false;
+    if (!form.shipping) return notify("请选择运费设置", "danger"), false;
+    if (form.shipping === "不包邮" && (Number.isNaN(shippingFee) || shippingFee <= 0)) return notify("不包邮商品请填写大于 0 的运费", "danger"), false;
 
+    const snapshot = snapshotBackendState();
+    const optimisticId = productId ?? nextTempId("product");
+    const previousProduct = productId ? backendProductsRef.current.find((item) => item.id === productId) : undefined;
     try {
-      if (productId) await updateProduct(productId, productPayload(form));
-      else await createProduct(productPayload(form));
-      await refreshData();
-      notify("商品已保存");
+      mergeBackendProduct(productFromFormSnapshot(optimisticId, form, previousProduct));
+      await runPendingAction(productId ? `save-product:${productId}` : "save-product:new", async () => {
+        const result = productId ? await updateProduct(productId, productPayload(form)) : await createProduct(productPayload(form));
+        if (!productId) removeBackendProduct(optimisticId);
+        mergeBackendProduct(result.product);
+        await refreshDataNow();
+        notify("商品已保存");
+      });
       return true;
     } catch (error) {
+      restoreBackendState(snapshot);
       notify(error instanceof Error ? error.message : "保存商品失败", "danger");
       return false;
     }
@@ -587,11 +923,16 @@ export function useMerchantAdmin() {
       tone: "danger",
       confirmText: "确认取消",
       onConfirm: async () => {
+        const snapshot = snapshotBackendState();
         try {
-          await cancelAuctionById(auctionId);
-          await refreshData();
-          notify("竞拍已取消，直播间已广播", "danger");
+          await runPendingAction(`cancel-auction:${auctionId}`, async () => {
+            const result = await cancelAuctionById(auctionId);
+            mergeBackendAuction(result.auction);
+            await refreshDataNow();
+            notify("竞拍已取消，直播间已广播", "danger");
+          });
         } catch (error) {
+          restoreBackendState(snapshot);
           notify(error instanceof Error ? error.message : "取消竞拍失败", "danger");
         }
       }
@@ -601,10 +942,16 @@ export function useMerchantAdmin() {
   function extendAuction(id: string, seconds: number) {
     const auctionId = runningAuctionId(id);
     if (!auctionId) return notify("只有当前正在拍卖的商品可以延长时间", "warning");
-    extendAuctionById(auctionId, seconds)
-      .then(refreshData)
-      .then(() => notify(`已延长 ${seconds} 秒，倒计时已更新`))
-      .catch((error) => notify(error instanceof Error ? error.message : "延长竞拍失败", "danger"));
+    const snapshot = snapshotBackendState();
+    runPendingAction(`extend-auction:${auctionId}`, async () => {
+      const result = await extendAuctionById(auctionId, seconds);
+      mergeBackendAuction(result.auction);
+      await refreshDataNow();
+      notify(`已延长 ${seconds} 秒，倒计时已更新`);
+    }).catch((error) => {
+      restoreBackendState(snapshot);
+      notify(error instanceof Error ? error.message : "延长竞拍失败", "danger");
+    });
   }
 
   function finishAuction(id: string) {
@@ -615,11 +962,16 @@ export function useMerchantAdmin() {
       message: "系统将按当前最高出价生成订单；若暂无出价则本轮不会生成订单。",
       confirmText: "结束本轮",
       onConfirm: async () => {
+        const snapshot = snapshotBackendState();
         try {
-          await endAuctionById(auctionId);
-          await refreshData();
-          notify("本轮竞拍已结束");
+          await runPendingAction(`finish-auction:${auctionId}`, async () => {
+            const result = await endAuctionById(auctionId);
+            mergeBackendAuction(result.auction);
+            await refreshDataNow();
+            notify("本轮竞拍已结束");
+          });
         } catch (error) {
+          restoreBackendState(snapshot);
           notify(error instanceof Error ? error.message : "结束竞拍失败", "danger");
         }
       }
@@ -633,11 +985,16 @@ export function useMerchantAdmin() {
       tone: "danger",
       confirmText: "关闭订单",
       onConfirm: async () => {
+        const snapshot = snapshotBackendState();
         try {
-          await closeOrderById(id);
-          await refreshData();
-          notify("订单已关闭", "warning");
+          await runPendingAction(`close-order:${id}`, async () => {
+            const result = await closeOrderById(id);
+            mergeBackendOrder(result.order);
+            await refreshDataNow();
+            notify("订单已关闭", "warning");
+          });
         } catch (error) {
+          restoreBackendState(snapshot);
           notify(error instanceof Error ? error.message : "关闭订单失败", "danger");
         }
       }
@@ -645,30 +1002,42 @@ export function useMerchantAdmin() {
   }
 
   function shipOrder(id: string, payload: { company: string; trackingNo: string }) {
-    shipOrderById(id, payload)
-      .then(refreshData)
-      .then(() => notify("发货信息已提交，订单状态已更新"))
-      .catch((error) => notify(error instanceof Error ? error.message : "订单发货失败", "danger"));
+    const snapshot = snapshotBackendState();
+    runPendingAction(`ship-order:${id}`, async () => {
+      const result = await shipOrderById(id, payload);
+      mergeBackendOrder(result.order);
+      await refreshDataNow();
+      notify("发货信息已提交，订单状态已更新");
+    }).catch((error) => {
+      restoreBackendState(snapshot);
+      notify(error instanceof Error ? error.message : "订单发货失败", "danger");
+    });
   }
 
   function addProductToLive(productId: string, liveId?: string) {
     const live = liveSessions.find((item) => item.id === liveId) ?? currentLive;
     if (!live) return;
-    if (live.status === "已结束") {
+    if (live.status === "已结束" || live.status === "等待恢复") {
       notify("已结束直播不能添加拍品", "warning");
       return;
     }
-    addProductToLiveSession(live.id, productId)
-      .then(refreshData)
-      .then(() => notify("商品已加入当前直播拍品队列"))
-      .catch((error) => notify(error instanceof Error ? error.message : "添加拍品失败", "danger"));
+    const snapshot = snapshotBackendState();
+    runPendingAction(`add-live-product:${live.id}:${productId}`, async () => {
+      const result = await addProductToLiveSession(live.id, productId);
+      mergeBackendLive(result.live);
+      await refreshDataNow();
+      notify("商品已加入当前直播拍品队列");
+    }).catch((error) => {
+      restoreBackendState(snapshot);
+      notify(error instanceof Error ? error.message : "添加拍品失败", "danger");
+    });
   }
 
   function removeProductFromLive(productId: string, liveId?: string) {
     const live = liveSessions.find((item) => item.id === liveId) ?? currentLive;
     const product = products.find((item) => item.id === productId);
     if (!live) return;
-    if (live.status === "已结束") {
+    if (live.status === "已结束" || live.status === "等待恢复") {
       notify("已结束直播不能移除拍品", "warning");
       return;
     }
@@ -683,11 +1052,16 @@ export function useMerchantAdmin() {
       tone: "danger",
       confirmText: "确认移除",
       onConfirm: async () => {
+        const snapshot = snapshotBackendState();
         try {
-          await removeProductFromLiveSession(live.id, productId);
-          await refreshData();
-          notify("拍品已从直播队列移除", "warning");
+          await runPendingAction(`remove-live-product:${live.id}:${productId}`, async () => {
+            const result = await removeProductFromLiveSession(live.id, productId);
+            mergeBackendLive(result.live);
+            await refreshDataNow();
+            notify("拍品已从直播队列移除", "warning");
+          });
         } catch (error) {
+          restoreBackendState(snapshot);
           notify(error instanceof Error ? error.message : "移除拍品失败", "danger");
         }
       }
@@ -751,8 +1125,10 @@ export function useMerchantAdmin() {
     openModal,
     closeModal,
     requestConfirm,
+    refreshData,
     closeConfirm,
     runConfirmed,
+    pendingAction,
     shelfProduct,
     batchShelf,
     createLive,

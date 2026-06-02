@@ -1,0 +1,128 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: livebidx-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: livebidx
+      POSTGRES_USER: livebidx
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U livebidx -d livebidx"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - livebidx
+
+  redis:
+    image: redis:7
+    container_name: livebidx-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    networks:
+      - livebidx
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    image: livebidx-backend
+    container_name: livebidx-migrate
+    restart: "no"
+    env_file:
+      - .env
+    command: ["npm", "run", "prisma:migrate:deploy", "-w", "backend"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - livebidx
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    image: livebidx-backend
+    container_name: livebidx-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      LOG_DIR: /app/backend/logs
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes:
+      - backend_logs:/app/backend/logs
+      - backend_uploads:/app/backend/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then((response) => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - livebidx
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+      args:
+        VITE_API_BASE_URL: ${PUBLIC_API_BASE_URL}
+        VITE_REALTIME_URL: ${PUBLIC_REALTIME_URL}
+    container_name: livebidx-frontend-build
+    volumes:
+      - frontend_dist:/dist
+    command: sh -c "rm -rf /dist/* && mkdir -p /dist/merchant /dist/mobile && cp -r /app/nginx/home/* /dist/ && cp -r /app/apps/merchant/dist/* /dist/merchant/ && cp -r /app/apps/mobile/dist/* /dist/mobile/"
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: livebidx-nginx
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_completed_successfully
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - frontend_dist:/usr/share/nginx/html:ro
+      - backend_uploads:/usr/share/nginx/uploads:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/merchant/ && wget -q --spider http://127.0.0.1/mobile/ && wget -q --spider http://127.0.0.1/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+    networks:
+      - livebidx
+
+volumes:
+  postgres_data:
+  redis_data:
+  frontend_dist:
+  backend_logs:
+  backend_uploads:
+
+networks:
+  livebidx:

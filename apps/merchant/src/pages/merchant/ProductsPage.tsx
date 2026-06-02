@@ -16,6 +16,8 @@ type ProductsPageProps = {
   liveSessions: LiveSession[];
   deleteProduct: (id: string) => void;
   openModal: (modal: ModalName, product?: Product) => void;
+  onRefresh: () => Promise<void>;
+  pendingAction?: string | null;
   onNotice: (text: string, tone?: Notice["tone"]) => void;
 };
 
@@ -24,24 +26,36 @@ export function ProductsPage({
   liveSessions,
   deleteProduct,
   openModal,
+  onRefresh,
+  pendingAction,
   onNotice
 }: ProductsPageProps) {
   const navigate = useNavigate();
   const location = useLocation();
+  const today = new Date().toISOString().slice(0, 10);
   const initialTab = location.state && typeof location.state === "object" && "tab" in location.state ? String(location.state.tab) : "listed";
   const initialKeyword = location.state && typeof location.state === "object" && "keyword" in location.state ? String(location.state.keyword) : "";
   const [tab, setTab] = useState(["pending", "sold"].includes(initialTab) ? initialTab : "listed");
   const [keyword, setKeyword] = useState(initialKeyword);
   const [statusFilter, setStatusFilter] = useState("全部状态");
   const [categoryFilter, setCategoryFilter] = useState("全部分类");
+  const [dateRange, setDateRange] = useState({ start: today, end: today });
   const [page, setPage] = useState(1);
+  const matchesDateRange = (item: Product) => {
+    const date = item.plannedTime?.slice(0, 10);
+    if (!date || date === "待设置") return true;
+    if (dateRange.start && date < dateRange.start) return false;
+    if (dateRange.end && date > dateRange.end) return false;
+    return true;
+  };
   const listedProducts = products
     .filter((item) => ["待开拍", "即将开拍", "讲解中", "竞拍中"].includes(item.status))
     .filter((item) => (statusFilter === "全部状态" ? true : getListedProductStatus(item) === statusFilter))
     .filter((item) => (keyword ? item.title.includes(keyword) || item.id.includes(keyword) : true));
   const pendingProducts = products
-    .filter((item) => ["待上架", "待审核", "已下架"].includes(item.status))
+    .filter((item) => ["待上架", "待审核"].includes(item.status))
     .filter((item) => (categoryFilter === "全部分类" ? true : item.category === categoryFilter))
+    .filter(matchesDateRange)
     .filter((item) => (keyword ? item.title.includes(keyword) || item.id.includes(keyword) : true));
   const soldProducts = products
     .filter((item) => item.status === "已成交")
@@ -65,7 +79,7 @@ export function ProductsPage({
   }
 
   function liveForProduct(productId: string) {
-    return liveSessions.find((live) => live.productIds.includes(productId) && ["待开播", "直播中"].includes(live.status));
+    return liveSessions.find((live) => live.productIds.includes(productId) && ["待开播", "直播中", "等待恢复"].includes(live.status));
   }
 
   return (
@@ -104,10 +118,12 @@ export function ProductsPage({
                   </>
                 )}
               </select>
-              <Button onClick={() => onNotice("商品列表已刷新")}>
+              <Button disabled={Boolean(pendingAction)} onClick={() => {
+                onRefresh().then(() => onNotice("商品列表已刷新")).catch((error) => onNotice(error instanceof Error ? error.message : "刷新失败", "danger"));
+              }}>
                 <RefreshCw size={16} /> 刷新
               </Button>
-              <Button tone="primary" onClick={() => navigate("/auction/products/new")}>添加商品</Button>
+              <Button tone="primary" disabled={Boolean(pendingAction)} onClick={() => navigate("/auction/products/new")}>添加商品</Button>
             </div>
 
             <div className="live-products">
@@ -151,9 +167,15 @@ export function ProductsPage({
                 <option>休闲食品</option>
               </select>
               <label className="date-range">
-                <input type="date" aria-label="开始日期" />
+                <input type="date" aria-label="开始日期" value={dateRange.start} onChange={(event) => {
+                  setDateRange((current) => ({ ...current, start: event.target.value }));
+                  setPage(1);
+                }} />
                 <span>~</span>
-                <input type="date" aria-label="结束日期" />
+                <input type="date" aria-label="结束日期" value={dateRange.end} onChange={(event) => {
+                  setDateRange((current) => ({ ...current, end: event.target.value }));
+                  setPage(1);
+                }} />
               </label>
               <Button tone="primary" onClick={() => navigate("/auction/products/new")}>添加商品</Button>
             </div>
@@ -186,9 +208,9 @@ export function ProductsPage({
                       <td>{product.plannedTime}</td>
                       <td>{product.duration}分钟</td>
                       <td className="compact-actions">
-                        <button onClick={() => navigate(`/auction/products/${product.id}/edit`)}>编辑规则</button>
-                        <button onClick={() => openModal("preview", product)}>预览</button>
-                        <button className="red" onClick={() => deleteProduct(product.id)}>删除</button>
+                        <button disabled={Boolean(pendingAction)} onClick={() => navigate(`/auction/products/${product.id}/edit`)}>编辑规则</button>
+                        <button disabled={Boolean(pendingAction)} onClick={() => openModal("preview", product)}>预览</button>
+                        <button className="red" disabled={Boolean(pendingAction)} onClick={() => deleteProduct(product.id)}>删除</button>
                       </td>
                     </tr>
                   )) : (
@@ -289,7 +311,7 @@ function ProductAuctionRow({
           ) : (
             <Button onClick={() => navigate(`/auction/products/${product.id}/detail`, { state: { returnTo: "/auction/products", returnState: { tab: "sold" }, returnLabel: "返回已拍卖商品" } })}>查看详情</Button>
           )
-        ) : live?.status === "直播中" ? null : (
+        ) : live?.status === "直播中" || live?.status === "等待恢复" ? null : (
           <Button onClick={() => navigate(`/auction/products/${product.id}/edit`)}>编辑</Button>
         )}
       </div>

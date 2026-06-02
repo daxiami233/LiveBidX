@@ -2,23 +2,27 @@ import { Router } from "express";
 import { prisma } from "../../config/prisma.js";
 import { requireAuth } from "../../middleware/auth.js";
 import { requireRole } from "../../middleware/role.js";
-import { emitLiveEnded, emitLiveSessions, emitLiveSessionState } from "../../realtime/auctionGateway.js";
+import { emitLiveAuctionsSoon, emitLiveEnded, emitLiveSessions, emitLiveSessionState, recordLiveMetricSnapshot } from "../../realtime/auctionGateway.js";
 import { asyncHandler, parseTags, toDate } from "../../utils/http.js";
 import { closeAuction } from "../auction/auction.service.js";
+import { productSummarySelect } from "../product/product.select.js";
+import { logger } from "../../utils/logger.js";
 
 const router = Router();
 
 const liveInclude = {
   products: {
     orderBy: { sortOrder: "asc" as const },
-    include: { product: true }
+    take: 50,
+    include: { product: { select: productSummarySelect } }
   },
   auctions: {
     orderBy: { createdAt: "desc" as const },
+    take: 80,
     include: {
-      product: true,
+      product: { select: productSummarySelect },
       highestBidder: { select: { id: true, nickname: true } },
-      order: true,
+      order: { select: { id: true, buyerId: true, status: true, createdAt: true } },
       _count: { select: { bids: true } }
     }
   }
@@ -30,6 +34,17 @@ function roomId() {
 
 function productIdsOf(live: { products?: Array<{ productId: string }> }) {
   return live.products?.map((item) => item.productId) ?? [];
+}
+
+function validateLiveText(title: string, tags: string[]) {
+  if (title.length > 80) return "直播标题不能超过 80 个字符";
+  if (tags.some((tag) => tag.length > 20)) return "直播标签不能超过 20 个字符";
+  if (tags.length > 8) return "直播标签最多 8 个";
+  return null;
+}
+
+function runAfterResponse(task: () => Promise<void>, label: string) {
+  void task().catch((error) => logger.error(label, { error }));
 }
 
 function nextCurrentProductIdAfterRemoval(
@@ -59,6 +74,7 @@ router.get(
     const lives = await prisma.liveSession.findMany({
       where: { hostId: res.locals.user.id },
       orderBy: [{ status: "asc" }, { scheduledAt: "desc" }],
+      take: 120,
       include: liveInclude
     });
 
@@ -72,7 +88,7 @@ router.get(
   requireRole("HOST"),
   asyncHandler(async (_req, res) => {
     const live = await prisma.liveSession.findFirst({
-      where: { hostId: res.locals.user.id, status: "LIVE" },
+      where: { hostId: res.locals.user.id, status: { in: ["LIVE", "PAUSED"] } },
       include: liveInclude
     });
 
@@ -95,6 +111,55 @@ router.get(
   })
 );
 
+router.get(
+  "/:id/metrics",
+  requireAuth,
+  requireRole("HOST"),
+  asyncHandler(async (req, res) => {
+    const live = await prisma.liveSession.findFirst({
+      where: { id: req.params.id, hostId: res.locals.user.id },
+      include: { auctions: { select: { id: true } } }
+    });
+
+    if (!live) {
+      res.status(404).json({ message: "直播场次不存在或无权限" });
+      return;
+    }
+
+    const snapshots = await prisma.liveMetricSnapshot.findMany({
+      where: { liveSessionId: live.id },
+      orderBy: { sampledAt: "asc" }
+    });
+
+    if (snapshots.length) {
+      res.json({
+        points: snapshots.map((item) => ({
+          time: item.sampledAt,
+          onlineCount: item.onlineCount,
+          bidderCount: item.bidderCount
+        }))
+      });
+      return;
+    }
+
+    const bidderCount = live.auctions.length
+      ? await prisma.bid.groupBy({
+          by: ["userId"],
+          where: { auctionId: { in: live.auctions.map((auction) => auction.id) } }
+        }).then((rows) => rows.length)
+      : 0;
+    const start = live.startedAt ?? live.scheduledAt ?? live.createdAt;
+    const end = live.endedAt ?? new Date();
+
+    res.json({
+      points: [
+        { time: start, onlineCount: live.onlineCount, bidderCount },
+        { time: end, onlineCount: live.onlineCount, bidderCount }
+      ]
+    });
+  })
+);
+
 router.post(
   "/",
   requireAuth,
@@ -105,8 +170,13 @@ router.post(
     const tags = parseTags(req.body.tags);
     const productIds: string[] = Array.isArray(req.body.productIds) ? req.body.productIds.map((id: unknown) => String(id)).filter(Boolean) : [];
 
-    if (!title || !scheduledAt) {
-      res.status(400).json({ message: "请填写直播标题和计划开播时间" });
+    if (!title || !scheduledAt || tags.length === 0) {
+      res.status(400).json({ message: "请填写直播标题、计划开播时间和直播标签" });
+      return;
+    }
+    const validationMessage = validateLiveText(title, tags);
+    if (validationMessage) {
+      res.status(400).json({ message: validationMessage });
       return;
     }
 
@@ -139,8 +209,8 @@ router.post(
       });
     }
 
-    await emitLiveSessions(res.locals.user.id);
     res.status(201).json({ live });
+    runAfterResponse(() => emitLiveSessions(res.locals.user.id), "emit_live_sessions_failed");
   })
 );
 
@@ -154,7 +224,7 @@ router.patch(
       res.status(404).json({ message: "直播场次不存在或无权限" });
       return;
     }
-    if (live.status === "LIVE") {
+    if (live.status === "LIVE" || live.status === "PAUSED") {
       res.status(409).json({ message: "直播中不能修改基础信息" });
       return;
     }
@@ -169,19 +239,31 @@ router.patch(
       nextScheduledAt = parsedScheduledAt;
     }
 
+    if (req.body.tags !== undefined && parseTags(req.body.tags).length === 0) {
+      res.status(400).json({ message: "直播标签不能为空" });
+      return;
+    }
+    const nextTitle = req.body.title === undefined ? live.title : String(req.body.title).trim();
+    const nextTags = req.body.tags === undefined ? live.tags : parseTags(req.body.tags);
+    const validationMessage = validateLiveText(nextTitle, nextTags);
+    if (validationMessage) {
+      res.status(400).json({ message: validationMessage });
+      return;
+    }
+
     const updated = await prisma.liveSession.update({
       where: { id: live.id },
       data: {
-        title: req.body.title === undefined ? undefined : String(req.body.title).trim(),
+        title: req.body.title === undefined ? undefined : nextTitle,
         scheduledAt: nextScheduledAt,
-        tags: req.body.tags === undefined ? undefined : parseTags(req.body.tags),
+        tags: req.body.tags === undefined ? undefined : nextTags,
         coverImage: req.body.coverImage === undefined ? undefined : String(req.body.coverImage).trim() || null
       },
       include: liveInclude
     });
 
-    await emitLiveSessions(res.locals.user.id);
     res.json({ live: updated });
+    runAfterResponse(() => emitLiveSessions(res.locals.user.id), "emit_live_sessions_failed");
   })
 );
 
@@ -195,7 +277,7 @@ router.delete(
       res.status(404).json({ message: "直播场次不存在或无权限" });
       return;
     }
-    if (live.status === "LIVE") {
+    if (live.status === "LIVE" || live.status === "PAUSED") {
       res.status(409).json({ message: "直播中不能删除，请先结束直播" });
       return;
     }
@@ -209,8 +291,8 @@ router.delete(
       prisma.liveSession.delete({ where: { id: live.id } })
     ]);
 
-    await emitLiveSessions(res.locals.user.id);
     res.json({ message: "直播场次已删除" });
+    runAfterResponse(() => emitLiveSessions(res.locals.user.id), "emit_live_sessions_failed");
   })
 );
 
@@ -262,11 +344,11 @@ router.post(
       await prisma.product.update({ where: { id: product.id }, data: { status: "ACTIVE" } });
     }
 
-    await emitLiveSessions(res.locals.user.id);
-    if (updated.status === "LIVE") {
-      await emitLiveSessionState(updated.id);
-    }
     res.status(201).json({ live: updated });
+    runAfterResponse(async () => {
+      await emitLiveSessions(res.locals.user.id);
+      if (updated.status === "LIVE") await emitLiveSessionState(updated.id);
+    }, "emit_live_product_added_failed");
   })
 );
 
@@ -298,11 +380,11 @@ router.delete(
       include: liveInclude
     });
 
-    await emitLiveSessions(res.locals.user.id);
-    if (updated.status === "LIVE") {
-      await emitLiveSessionState(updated.id);
-    }
     res.json({ live: updated });
+    runAfterResponse(async () => {
+      await emitLiveSessions(res.locals.user.id);
+      if (updated.status === "LIVE") await emitLiveSessionState(updated.id);
+    }, "emit_live_product_removed_failed");
   })
 );
 
@@ -316,39 +398,42 @@ router.post(
       res.status(404).json({ message: "直播场次不存在或无权限" });
       return;
     }
-    if (live.status === "LIVE") {
-      res.json({ live });
-      return;
-    }
     if (live.status === "ENDED") {
       res.status(409).json({ message: "已结束的直播不能重新开播" });
       return;
     }
 
     const running = await prisma.liveSession.findFirst({
-      where: { hostId: res.locals.user.id, status: "LIVE", id: { not: live.id } }
+      where: { hostId: res.locals.user.id, status: { in: ["LIVE", "PAUSED"] }, id: { not: live.id } }
     });
     if (running) {
       res.status(409).json({ message: "当前已有直播进行中，请先结束当前直播" });
       return;
     }
 
-    const firstProductId = live.currentProductId ?? productIdsOf(live)[0] ?? null;
+    const firstProductId = live.currentProductId ?? (live.status === "SCHEDULED" ? productIdsOf(live)[0] ?? null : null);
     const updated = await prisma.liveSession.update({
       where: { id: live.id },
       data: {
         status: "LIVE",
-        startedAt: new Date(),
-        onlineCount: 0,
+        startedAt: live.startedAt ?? new Date(),
+        hostLastSeenAt: new Date(),
+        hostDisconnectedAt: null,
+        pausedAt: null,
         streamStatus: "正常",
+        networkStatus: "良好",
         currentProductId: firstProductId
       },
       include: liveInclude
     });
 
-    await emitLiveSessions(res.locals.user.id);
-    await emitLiveSessionState(updated.id);
     res.json({ live: updated });
+    runAfterResponse(async () => {
+      await recordLiveMetricSnapshot(updated.id, { onlineCount: updated.onlineCount, bidderCount: 0 });
+      await emitLiveSessions(res.locals.user.id);
+      await emitLiveSessionState(updated.id);
+      await emitLiveAuctionsSoon();
+    }, "emit_live_started_failed");
   })
 );
 
@@ -358,7 +443,7 @@ router.post(
   requireRole("HOST"),
   asyncHandler(async (req, res) => {
     const live = await loadLive(req.params.id, res.locals.user.id);
-    if (!live || live.status !== "LIVE") {
+    if (!live || (live.status !== "LIVE" && live.status !== "PAUSED")) {
       res.status(404).json({ message: "当前直播不存在或未开始" });
       return;
     }
@@ -369,27 +454,60 @@ router.post(
     });
 
     const endedAt = new Date();
-    for (const auction of runningAuctions) {
-      await closeAuction(auction.id, endedAt);
-    }
+    const updated = await prisma.$transaction(async (tx) => {
+      for (const auction of runningAuctions) {
+        await tx.auction.updateMany({
+          where: { id: auction.id, status: "RUNNING" },
+          data: { status: "ENDED", endTime: endedAt }
+        });
+      }
 
-    const updated = await prisma.liveSession.update({
-      where: { id: live.id },
-      data: {
-        status: "ENDED",
-        endedAt,
-        activeAuctionProductId: null,
-        currentProductId: null,
-        onlineCount: 0,
-        streamStatus: "未推流"
-      },
-      include: liveInclude
+      const auctionsWithWinners = runningAuctions.length
+        ? await tx.auction.findMany({
+            where: { id: { in: runningAuctions.map((auction) => auction.id) }, highestBidderId: { not: null } },
+            include: { order: true, product: { select: { id: true, shippingFee: true } } }
+          })
+        : [];
+
+      for (const auction of auctionsWithWinners) {
+        if (auction.order || !auction.highestBidderId) continue;
+        const shippingFee = Math.max(0, auction.product.shippingFee ?? 0);
+        await tx.order.create({
+          data: {
+            auctionId: auction.id,
+            productId: auction.productId,
+            buyerId: auction.highestBidderId,
+            amount: auction.currentPrice + shippingFee,
+            shippingFee
+          }
+        });
+      }
+
+      return tx.liveSession.update({
+        where: { id: live.id },
+        data: {
+          status: "ENDED",
+          endedAt,
+          activeAuctionProductId: null,
+          currentProductId: null,
+          hostDisconnectedAt: null,
+          pausedAt: null,
+          onlineCount: 0,
+          networkStatus: "良好",
+          streamStatus: "未推流"
+        },
+        include: liveInclude
+      });
     });
 
-    await emitLiveSessions(res.locals.user.id);
-    await emitLiveSessionState(updated.id);
-    await emitLiveEnded(updated.id);
     res.json({ live: updated });
+    runAfterResponse(async () => {
+      await recordLiveMetricSnapshot(updated.id, { onlineCount: 0, bidderCount: 0 });
+      await emitLiveSessions(res.locals.user.id);
+      await emitLiveSessionState(updated.id);
+      await emitLiveEnded(updated.id);
+      await emitLiveAuctionsSoon();
+    }, "emit_live_ended_failed");
   })
 );
 
@@ -400,7 +518,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const productId = String(req.body.productId ?? "");
     const live = await loadLive(req.params.id, res.locals.user.id);
-    if (!live || live.status !== "LIVE") {
+    if (!live || (live.status !== "LIVE" && live.status !== "PAUSED")) {
       res.status(404).json({ message: "直播不存在或未开始" });
       return;
     }
@@ -423,8 +541,8 @@ router.post(
       include: liveInclude
     });
 
-    await emitLiveSessionState(updated.id);
     res.json({ live: updated });
+    runAfterResponse(() => emitLiveSessionState(updated.id), "emit_current_product_failed");
   })
 );
 
