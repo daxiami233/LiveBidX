@@ -67,8 +67,7 @@ describeDb("order API", () => {
     const completed = await request(app).post(`/api/mobile/orders/${fixture.order.id}/complete`).set(auth(fixture.buyer.token)).expect(200);
     expect(completed.body.order.status).toBe("已完成");
 
-    const pending = await createPendingOrder();
-    await request(app).post(`/api/orders/${pending.order.id}/complete`).set(auth(pending.host.token)).expect(409);
+    await request(app).post(`/api/orders/${fixture.order.id}/complete`).set(auth(fixture.host.token)).expect(404);
   });
 
   it("rejects address changes after shipping", async () => {
@@ -93,8 +92,10 @@ describeDb("mobile API", () => {
     await request(app).get("/api/mobile/live-rooms").set(auth(host.token)).expect(403);
     const response = await request(app).get("/api/mobile/live-rooms").set(auth(customer.token)).expect(200);
     expect(response.body.rooms).toHaveLength(2);
-    expect(response.body.rooms[0].currentProduct.id).toBe(product.id);
-    expect(response.body.rooms[1].currentProduct).toBeNull();
+    const roomWithProduct = response.body.rooms.find((room: { currentProduct: { id: string } | null }) => room.currentProduct);
+    const roomWithoutProduct = response.body.rooms.find((room: { currentProduct: { id: string } | null }) => !room.currentProduct);
+    expect(roomWithProduct.currentProduct.id).toBe(product.id);
+    expect(roomWithoutProduct.currentProduct).toBeNull();
   });
 
   it("filters live rooms by tag and supports follow actions", async () => {
@@ -104,7 +105,7 @@ describeDb("mobile API", () => {
     await createLive(host.user.id, [product.id], { status: "LIVE", currentProductId: product.id, tags: ["珠宝", "新品"] });
 
     const all = await request(app).get("/api/mobile/live-rooms").set(auth(customer.token)).expect(200);
-    expect(all.body.featuredTags).toContain("关注");
+    expect(all.body.featuredTags).toContain("珠宝饰品");
     expect(all.body.rooms[0].tags).toContain("珠宝");
     expect(all.body.rooms[0].isFollowed).toBe(false);
 

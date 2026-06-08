@@ -4,7 +4,6 @@ const statusClass: Record<string, string> = {
   竞拍中: "danger",
   讲解中: "info",
   待上架: "info",
-  待审核: "warning",
   即将开拍: "info",
   已成交: "success",
   流拍: "muted",

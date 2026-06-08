@@ -229,40 +229,4 @@ router.post(
   })
 );
 
-router.post(
-  "/:id/complete",
-  requireAuth,
-  requireRole("HOST"),
-  asyncHandler(async (req, res) => {
-    const order = await prisma.order.findFirst({
-      where: { id: req.params.id, auction: { hostId: res.locals.user.id } }
-    });
-
-    if (!order) {
-      res.status(404).json({ message: "订单不存在或无权限" });
-      return;
-    }
-    if (order.status !== "SHIPPED") {
-      res.status(409).json({ message: "只有已发货订单可以完成" });
-      return;
-    }
-
-    const updated = await prisma.order.updateMany({
-      where: { id: order.id, status: "SHIPPED" },
-      data: { status: "COMPLETED" }
-    });
-    if (updated.count === 0) {
-      res.status(409).json({ message: "订单状态已变化，请刷新后重试" });
-      return;
-    }
-
-    const completed = await prisma.order.findUniqueOrThrow({
-      where: { id: order.id },
-      include: orderInclude
-    });
-
-    res.json({ order: completed, message: "订单已完成" });
-  })
-);
-
 export default router;

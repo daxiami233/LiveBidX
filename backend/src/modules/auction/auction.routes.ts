@@ -482,6 +482,12 @@ router.post(
       await emitLiveAuctionsSoon();
 
       res.status(201).json({ auction: toAuctionDto(result.auction) });
+    } catch (error) {
+      if (error && typeof error === "object" && "statusCode" in error) {
+        throw error;
+      }
+      const message = error instanceof Error ? error.message : "出价失败";
+      res.status(400).json({ message });
     } finally {
       await releaseAuctionLock(req.params.id, lockId);
     }

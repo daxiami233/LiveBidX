@@ -25,6 +25,7 @@ export function LiveReportPage({ liveSessions, products }: LiveReportPageProps) 
   const orders = soldProducts.length;
   const totalBids = liveProducts.reduce((sum, item) => sum + item.bidCount, 0);
   const conversion = liveProducts.length ? `${Math.round((soldProducts.length / liveProducts.length) * 100)}%` : "--";
+  const peakOnline = Math.max(live?.peakOnline ?? 0, ...metricPoints.map((point) => point.onlineCount));
 
   useEffect(() => {
     if (!live?.id) return;
@@ -59,7 +60,7 @@ export function LiveReportPage({ liveSessions, products }: LiveReportPageProps) 
         <div className="metric-grid four">
           <MetricCard icon={<WalletCards size={24} />} title="成交额" value={money(revenue)} sub="单场直播汇总" />
           <MetricCard icon={<Gavel size={24} />} title="成交单数" value={String(orders)} sub="按拍品成交统计" tone="green" />
-          <MetricCard icon={<UsersRound size={24} />} title="在线峰值" value={live.onlineCount.toLocaleString()} sub="直播期间最高在线" tone="orange" />
+          <MetricCard icon={<UsersRound size={24} />} title="在线峰值" value={peakOnline.toLocaleString()} sub="直播期间最高在线" tone="orange" />
           <MetricCard icon={<BarChart3 size={24} />} title="竞拍转化率" value={conversion} sub="成交拍品 / 上架拍品" tone="purple" />
         </div>
 
@@ -68,7 +69,7 @@ export function LiveReportPage({ liveSessions, products }: LiveReportPageProps) 
             <div className="panel-head">
               <h2>直播人数趋势</h2>
             </div>
-            <LivePeopleTrendChart points={metricPoints} fallbackOnline={live.onlineCount} fallbackBidders={liveProducts.filter((item) => item.bidCount > 0).length} />
+            <LivePeopleTrendChart points={metricPoints} fallbackOnline={peakOnline} fallbackBidders={Math.max(live.peakBidders, liveProducts.filter((item) => item.bidCount > 0).length)} />
           </section>
           <section className="panel live-report-insight">
             <div className="panel-head">

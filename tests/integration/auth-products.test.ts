@@ -158,7 +158,7 @@ describeDb("product API", () => {
   beforeEach(resetDb);
   afterAll(() => prisma.$disconnect());
 
-  it("lets HOST create draft and reviewing products", async () => {
+  it("lets HOST create draft products", async () => {
     const { token } = await createUser("HOST");
 
     const draft = await request(app).post("/api/products").set(auth(token)).send({
@@ -171,8 +171,8 @@ describeDb("product API", () => {
     }).expect(201);
     expect(draft.body.product.status).toBe("DRAFT");
 
-    const reviewing = await request(app).post("/api/products").set(auth(token)).send({
-      title: "审核拍品",
+    const submitted = await request(app).post("/api/products").set(auth(token)).send({
+      title: "提交拍品",
       category: "水果",
       imageUrl: "https://example.com/b.jpg",
       startPrice: 100,
@@ -180,7 +180,7 @@ describeDb("product API", () => {
       capPrice: 120,
       mode: "submit"
     }).expect(201);
-    expect(reviewing.body.product.status).toBe("REVIEWING");
+    expect(submitted.body.product.status).toBe("DRAFT");
   });
 
   it("rejects invalid product payloads and CUSTOMER access", async () => {

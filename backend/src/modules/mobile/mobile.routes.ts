@@ -175,6 +175,10 @@ function liveRoomDto(live: any) {
     heatRank: live.status === "LIVE" ? "实时热拍" : live.status === "PAUSED" ? "等待恢复" : "预约中",
     soldCount: live.auctions.filter((auction: any) => auction.order).length,
     startsAt: live.status === "LIVE" ? "直播中" : live.status === "PAUSED" ? "等待恢复" : live.scheduledAt.toISOString(),
+    playUrl: live.playUrl ?? null,
+    streamMode: live.streamMode ?? "SRS",
+    mockVideoUrl: live.mockVideoUrl ?? null,
+    streamStatus: live.streamStatus ?? null,
     currentProduct: currentProduct ? productDto({
       ...currentProduct,
       currentPrice: runningAuction?.currentPrice ?? currentProduct.startPrice,

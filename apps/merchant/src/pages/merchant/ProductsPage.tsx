@@ -53,7 +53,7 @@ export function ProductsPage({
     .filter((item) => (statusFilter === "全部状态" ? true : getListedProductStatus(item) === statusFilter))
     .filter((item) => (keyword ? item.title.includes(keyword) || item.id.includes(keyword) : true));
   const pendingProducts = products
-    .filter((item) => ["待上架", "待审核"].includes(item.status))
+    .filter((item) => item.status === "待上架")
     .filter((item) => (categoryFilter === "全部分类" ? true : item.category === categoryFilter))
     .filter(matchesDateRange)
     .filter((item) => (keyword ? item.title.includes(keyword) || item.id.includes(keyword) : true));

@@ -17,7 +17,7 @@ type BackendUserSummary = {
 };
 
 export type BackendOrderStatus = "PENDING_PAYMENT" | "PAID" | "SHIPPED" | "COMPLETED" | "CANCELLED";
-export type BackendProductStatus = "DRAFT" | "REVIEWING" | "ACTIVE" | "ARCHIVED";
+export type BackendProductStatus = "DRAFT" | "ACTIVE" | "ARCHIVED";
 export type BackendAuctionStatus = "PENDING" | "RUNNING" | "ENDED" | "CANCELLED";
 export type BackendLiveStatus = "SCHEDULED" | "LIVE" | "PAUSED" | "ENDED" | "CANCELLED";
 
@@ -92,6 +92,12 @@ export type BackendLiveSession = {
   onlineCount: number;
   networkStatus: string;
   streamStatus: string;
+  streamKey?: string | null;
+  pushUrl?: string | null;
+  playUrl?: string | null;
+  streamMode?: string | null;
+  mockVideoUrl?: string | null;
+  metricSnapshots?: BackendLiveMetricSnapshot[];
   currentProductId?: string | null;
   activeAuctionProductId?: string | null;
   createdAt: string;
@@ -102,6 +108,12 @@ export type BackendLiveSession = {
 
 export type BackendLiveMetricPoint = {
   time: string;
+  onlineCount: number;
+  bidderCount: number;
+};
+
+export type BackendLiveMetricSnapshot = {
+  sampledAt: string;
   onlineCount: number;
   bidderCount: number;
 };
@@ -295,13 +307,6 @@ export function deleteProductById(id: string) {
   return request<{ product: BackendProduct; mode: "ARCHIVED" | "DELETED"; message?: string }>(`/products/${id}`, { method: "DELETE" }, true);
 }
 
-export function reviewProductById(id: string, approved: boolean) {
-  return request<{ product: BackendProduct; message?: string }>(`/products/${id}/review`, {
-    method: "POST",
-    body: JSON.stringify({ approved })
-  }, true);
-}
-
 export function fetchHostLives() {
   return request<{ lives: BackendLiveSession[] }>("/lives", {}, true);
 }
@@ -324,6 +329,17 @@ export function deleteLiveById(id: string) {
   return request<{ message?: string }>(`/lives/${id}`, { method: "DELETE" }, true);
 }
 
+export function fetchLiveStreamInfo(id: string) {
+  return request<{ stream: Pick<BackendLiveSession, "streamKey" | "pushUrl" | "playUrl" | "streamMode" | "mockVideoUrl" | "streamStatus"> }>(`/lives/${id}/stream-info`, {}, true);
+}
+
+export function regenerateLiveStreamKey(id: string) {
+  return request<{
+    live: BackendLiveSession;
+    stream: Pick<BackendLiveSession, "streamKey" | "pushUrl" | "playUrl" | "streamMode" | "mockVideoUrl" | "streamStatus">;
+  }>(`/lives/${id}/stream-key/regenerate`, { method: "POST" }, true);
+}
+
 export function addProductToLiveSession(liveId: string, productId: string) {
   return request<{ live: BackendLiveSession }>(`/lives/${liveId}/products`, {
     method: "POST",
@@ -333,6 +349,13 @@ export function addProductToLiveSession(liveId: string, productId: string) {
 
 export function removeProductFromLiveSession(liveId: string, productId: string) {
   return request<{ live: BackendLiveSession }>(`/lives/${liveId}/products/${productId}`, { method: "DELETE" }, true);
+}
+
+export function reorderLiveProducts(liveId: string, productIds: string[]) {
+  return request<{ live: BackendLiveSession }>(`/lives/${liveId}/products/reorder`, {
+    method: "PATCH",
+    body: JSON.stringify({ productIds })
+  }, true);
 }
 
 export function startLiveById(id: string) {

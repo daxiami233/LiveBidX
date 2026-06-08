@@ -108,10 +108,6 @@ export async function placeAuctionBid(auctionId: string, userId: string, amount:
       throw new Error("您当前已是最高出价者，无需再次加价");
     }
 
-    if (auction.capPrice !== null && Math.round(amount) > auction.capPrice) {
-      throw new Error(`出价不能超过封顶价 ${auction.capPrice}`);
-    }
-
     const bidUpdate = calculateBidUpdate({
       amount,
       currentPrice: auction.currentPrice,

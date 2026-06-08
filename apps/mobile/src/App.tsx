@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Hls from "hls.js";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 import {
   Bell,
@@ -42,6 +43,7 @@ import {
   remindLive,
   resetPassword,
   sendVerificationCode,
+  streamSupportMessage,
   followHost,
   fetchFollowingHosts,
   unfollowHost,
@@ -103,6 +105,7 @@ type FollowingHostItem = {
   createdAt: string;
   live: MobileLiveRoom | null;
 };
+type SupportMessage = { id: string; role: "user" | "assistant"; text: string };
 type LiveRoomCacheEntry = {
   room: MobileLiveRoom;
   queue: MobileProduct[];
@@ -1022,6 +1025,11 @@ function LiveRoomPage() {
   return (
     <main className="live-room">
       <div className={`live-stage cover-${room.coverTone}`}>
+        <LiveVideo
+          playUrl={room.streamMode === "MOCK" ? room.mockVideoUrl : room.playUrl}
+          posterUrl={product?.imageUrl}
+          streamStatus={room.streamStatus}
+        />
         <header className="live-topbar">
           <div className="host-face">{room.merchant.slice(0, 1) || "商"}</div>
           <div>
@@ -1235,6 +1243,248 @@ function LiveRoomPage() {
       )}
       {liveEnded && <LiveEndedDialog onExit={exitLiveRoom} />}
     </main>
+  );
+}
+
+function streamKeyFromPlayUrl(playUrl?: string | null) {
+  if (!playUrl) return null;
+  try {
+    const pathname = new URL(playUrl, window.location.origin).pathname;
+    const filename = pathname.split("/").filter(Boolean).pop();
+    return filename?.replace(/\.m3u8$/i, "") || null;
+  } catch {
+    return null;
+  }
+}
+
+function rtcPlayApiUrl(streamKey: string) {
+  const url = new URL("/rtc/v1/play/", window.location.origin);
+  url.searchParams.set("app", "live");
+  url.searchParams.set("stream", streamKey);
+  return url.toString();
+}
+
+function rtcStreamUrl(streamKey: string) {
+  return `webrtc://${window.location.host}/live/${streamKey}`;
+}
+
+function waitForIceGatheringComplete(connection: RTCPeerConnection, timeoutMs = 2500) {
+  if (connection.iceGatheringState === "complete") return Promise.resolve();
+
+  return new Promise<void>((resolve) => {
+    const timeout = window.setTimeout(done, timeoutMs);
+
+    function done() {
+      window.clearTimeout(timeout);
+      connection.removeEventListener("icegatheringstatechange", onStateChange);
+      resolve();
+    }
+
+    function onStateChange() {
+      if (connection.iceGatheringState === "complete") done();
+    }
+
+    connection.addEventListener("icegatheringstatechange", onStateChange);
+  });
+}
+
+function LiveVideo({
+  playUrl,
+  posterUrl,
+  streamStatus
+}: {
+  playUrl?: string | null;
+  posterUrl?: string | null;
+  streamStatus?: string | null;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [playbackState, setPlaybackState] = useState<"idle" | "loading" | "playing" | "waiting">("idle");
+
+  useEffect(() => {
+    const video = videoRef.current;
+    const source = playUrl?.trim();
+    if (!video || !source) {
+      setPlaybackState("idle");
+      return;
+    }
+
+    let hls: Hls | null = null;
+    let peerConnection: RTCPeerConnection | null = null;
+    let retryTimer: number | undefined;
+    let rtcFallbackTimer: number | undefined;
+    let stopped = false;
+    const markPlaying = () => setPlaybackState("playing");
+    const markWaiting = () => setPlaybackState("waiting");
+    const cleanupHls = () => {
+      hls?.destroy();
+      hls = null;
+    };
+    const cleanupRtc = () => {
+      peerConnection?.close();
+      peerConnection = null;
+    };
+    const retryPlayback = () => {
+      if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.paused) return;
+      if (hls) {
+        hls.stopLoad();
+        hls.startLoad(-1);
+      } else if (!peerConnection) {
+        video.load();
+      }
+      video.play().catch(() => undefined);
+    };
+    const startHlsPlayback = () => {
+      if (stopped || hls) return;
+      cleanupRtc();
+      if (video.canPlayType("application/vnd.apple.mpegurl")) {
+        video.src = source;
+      } else if (Hls.isSupported()) {
+        hls = new Hls({
+          lowLatencyMode: true,
+          backBufferLength: 10,
+          liveSyncDurationCount: 1,
+          liveMaxLatencyDurationCount: 3,
+          maxLiveSyncPlaybackRate: 1.5
+        });
+        hls.on(Hls.Events.ERROR, (_event, data) => {
+          setPlaybackState("waiting");
+          if (!data.fatal) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            hls?.startLoad(-1);
+            return;
+          }
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            hls?.recoverMediaError();
+          }
+        });
+        hls.loadSource(source);
+        hls.attachMedia(video);
+      } else {
+        video.src = source;
+      }
+      video.play().catch(() => undefined);
+    };
+
+    setPlaybackState("loading");
+    video.addEventListener("playing", markPlaying);
+    video.addEventListener("waiting", markWaiting);
+    video.addEventListener("stalled", markWaiting);
+    video.addEventListener("error", markWaiting);
+
+    const streamKey = streamKeyFromPlayUrl(source);
+    if (!streamKey || typeof RTCPeerConnection === "undefined") {
+      startHlsPlayback();
+    } else {
+      peerConnection = new RTCPeerConnection({
+        bundlePolicy: "max-bundle",
+        rtcpMuxPolicy: "require"
+      });
+      peerConnection.addTransceiver("video", { direction: "recvonly" });
+      peerConnection.addTransceiver("audio", { direction: "recvonly" });
+      peerConnection.addEventListener("track", (event) => {
+        const [stream] = event.streams;
+        if (stream && video.srcObject !== stream) {
+          cleanupHls();
+          video.srcObject = stream;
+          video.play().catch(() => undefined);
+        }
+      });
+      peerConnection.addEventListener("connectionstatechange", () => {
+        if (!peerConnection || stopped) return;
+        if (peerConnection.connectionState === "connected") {
+          window.clearTimeout(rtcFallbackTimer);
+          setPlaybackState("playing");
+        }
+        if (peerConnection.connectionState === "failed" || peerConnection.connectionState === "disconnected") {
+          setPlaybackState("waiting");
+          startHlsPlayback();
+        }
+      });
+
+      peerConnection.createOffer()
+        .then((offer) => peerConnection?.setLocalDescription(offer))
+        .then(() => peerConnection ? waitForIceGatheringComplete(peerConnection) : undefined)
+        .then(() => {
+          if (!peerConnection?.localDescription?.sdp) throw new Error("没有生成播放 SDP");
+          const api = rtcPlayApiUrl(streamKey);
+          return fetch(api, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              api,
+              streamurl: rtcStreamUrl(streamKey),
+              sdp: peerConnection.localDescription.sdp,
+              tid: String(Date.now()),
+              clientip: null
+            })
+          });
+        })
+        .then((response) => {
+          if (!response.ok) throw new Error(`WebRTC 播放失败：${response.status}`);
+          return response.json() as Promise<{ code?: number; sdp?: string; msg?: string }>;
+        })
+        .then((payload) => {
+          if (payload.code && payload.code !== 0) throw new Error(payload.msg || "WebRTC 播放失败");
+          if (!payload.sdp) throw new Error("WebRTC 播放没有返回 SDP");
+          return peerConnection?.setRemoteDescription({ type: "answer", sdp: payload.sdp });
+        })
+        .catch(() => {
+          if (!stopped) startHlsPlayback();
+        });
+
+      rtcFallbackTimer = window.setTimeout(() => {
+        if (playbackState !== "playing") startHlsPlayback();
+      }, 8000);
+    }
+
+    video.play().catch(() => undefined);
+    retryTimer = window.setInterval(retryPlayback, 5000);
+    return () => {
+      stopped = true;
+      if (retryTimer) window.clearInterval(retryTimer);
+      if (rtcFallbackTimer) window.clearTimeout(rtcFallbackTimer);
+      video.removeEventListener("playing", markPlaying);
+      video.removeEventListener("waiting", markWaiting);
+      video.removeEventListener("stalled", markWaiting);
+      video.removeEventListener("error", markWaiting);
+      cleanupRtc();
+      cleanupHls();
+      video.srcObject = null;
+      video.removeAttribute("src");
+      video.load();
+    };
+  }, [playUrl]);
+
+  const waitingForPush = Boolean(playUrl && streamStatus && streamStatus !== "正常");
+  const showStatus = !playUrl || playbackState !== "playing";
+  const statusText = !playUrl
+    ? "等待直播画面"
+    : waitingForPush
+      ? "等待主播画面接入"
+      : "直播画面连接中";
+
+  if (!playUrl) {
+    return (
+      <div className="live-video-placeholder">
+        {posterUrl ? <img src={resolveImageUrl(posterUrl)} alt="" /> : null}
+        <div className="live-video-status">{statusText}</div>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <video
+        ref={videoRef}
+        className="live-video"
+        poster={posterUrl ? resolveImageUrl(posterUrl) : undefined}
+        muted
+        playsInline
+        autoPlay
+        controls={false}
+      />
+      {showStatus && <div className="live-video-status">{statusText}</div>}
+    </>
   );
 }
 
@@ -2005,6 +2255,7 @@ function AddressesPage() {
 }
 
 function SettingsPage({ user, onLogout }: { user: AuthUser | null; onLogout: () => void }) {
+  const navigate = useNavigate();
   const [tip, setTip] = useState<string | null>(null);
   const settings = [
     { icon: User, label: "账号信息", value: user?.nickname ?? "未命名用户" },
@@ -2029,6 +2280,10 @@ function SettingsPage({ user, onLogout }: { user: AuthUser | null; onLogout: () 
           const Icon = item.icon;
           return (
             <button key={item.label} type="button" onClick={() => {
+              if (item.label === "联系客服") {
+                navigate("/mobile/support", { state: { from: "/mobile/settings" } });
+                return;
+              }
               setTip(`${item.label}即将开放`);
               window.setTimeout(() => setTip(null), 1400);
             }}>
@@ -2041,6 +2296,102 @@ function SettingsPage({ user, onLogout }: { user: AuthUser | null; onLogout: () 
         })}
       </section>
       <button className="logout-button" type="button" onClick={onLogout}>退出登录</button>
+    </main>
+  );
+}
+
+function SupportChatPage() {
+  const [messages, setMessages] = useState<SupportMessage[]>([
+    {
+      id: "welcome",
+      role: "assistant",
+      text: "你好，我是 LiveBidX 在线客服。可以帮你查询订单、竞拍记录、收货地址，也能说明退款、发货和保证金规则。"
+    }
+  ]);
+  const [input, setInput] = useState("");
+  const [sending, setSending] = useState(false);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ block: "end" });
+  }, [messages, sending]);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  async function sendSupport(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const text = input.trim();
+    if (!text || sending) return;
+
+    const assistantId = `assistant-${Date.now()}`;
+    const controller = new AbortController();
+    abortRef.current?.abort();
+    abortRef.current = controller;
+    setInput("");
+    setSending(true);
+    setMessages((current) => [
+      ...current,
+      { id: `user-${Date.now()}`, role: "user", text },
+      { id: assistantId, role: "assistant", text: "正在查询..." }
+    ]);
+
+    try {
+      let received = false;
+      await streamSupportMessage(
+        text,
+        getMobileToken(),
+        (delta) => {
+          received = true;
+          setMessages((current) => current.map((item) => item.id === assistantId ? {
+            ...item,
+            text: item.text === "正在查询..." ? delta : `${item.text}${delta}`
+          } : item));
+        },
+        (name) => {
+          setMessages((current) => current.map((item) => item.id === assistantId && item.text === "正在查询..." ? {
+            ...item,
+            text: name ? "正在查询你的相关信息..." : item.text
+          } : item));
+        },
+        controller.signal
+      );
+      if (!received) {
+        setMessages((current) => current.map((item) => item.id === assistantId ? { ...item, text: "客服助手暂时没有返回内容，请稍后再试。" } : item));
+      }
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      setMessages((current) => current.map((item) => item.id === assistantId ? {
+        ...item,
+        text: error instanceof Error ? error.message : "客服助手暂时不可用"
+      } : item));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <main className="mobile-shell page-shell support-chat-page">
+      <PageHeader title="在线客服" fallback="/mobile/settings" />
+      <section className="support-chat-list">
+        {messages.map((message) => (
+          <article className={`support-bubble ${message.role}`} key={message.id}>
+            {message.text}
+          </article>
+        ))}
+        <div ref={bottomRef} />
+      </section>
+      <form className="support-chat-input" onSubmit={sendSupport}>
+        <input
+          value={input}
+          onChange={(event) => setInput(event.target.value)}
+          disabled={sending}
+          placeholder="输入订单、竞拍或退款问题"
+        />
+        <button type="submit" disabled={sending || !input.trim()} aria-label="发送">
+          <Send size={20} />
+        </button>
+      </form>
     </main>
   );
 }
@@ -2405,6 +2756,7 @@ export default function App() {
       <Route path="/mobile/bid-history" element={authed ? <BidHistoryPage /> : <Navigate to="/mobile/login" replace />} />
       <Route path="/mobile/addresses" element={authed ? <AddressesPage /> : <Navigate to="/mobile/login" replace />} />
       <Route path="/mobile/settings" element={authed ? <SettingsPage user={authUser} onLogout={handleLogout} /> : <Navigate to="/mobile/login" replace />} />
+      <Route path="/mobile/support" element={authed ? <SupportChatPage /> : <Navigate to="/mobile/login" replace />} />
       <Route path="*" element={<Navigate to={authed ? "/mobile/live-hall" : "/mobile/login"} replace />} />
     </Routes>
   );

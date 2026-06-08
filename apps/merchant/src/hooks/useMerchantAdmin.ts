@@ -13,7 +13,8 @@ import {
   extendAuctionById,
   fetchMerchantBootstrap,
   fetchHostOrders,
-  reviewProductById,
+  regenerateLiveStreamKey,
+  reorderLiveProducts,
   removeProductFromLiveSession,
   resolveImageUrl,
   setCurrentLiveProduct,
@@ -106,6 +107,8 @@ function hasEndedAuctionFor(productId: string, auctions: BackendAuction[]) {
 
 function toLiveSession(live: BackendLiveSession): LiveSession {
   const productIds = live.products?.map((item) => item.productId) ?? [];
+  const peakOnline = Math.max(live.onlineCount, ...(live.metricSnapshots ?? []).map((item) => item.onlineCount));
+  const peakBidders = Math.max(0, ...(live.metricSnapshots ?? []).map((item) => item.bidderCount));
   return {
     id: live.id,
     title: live.title,
@@ -117,10 +120,17 @@ function toLiveSession(live: BackendLiveSession): LiveSession {
     host: "当前主播",
     roomId: live.roomId,
     onlineCount: live.onlineCount,
+    peakOnline,
+    peakBidders,
     productIds,
     currentProductId: live.currentProductId ?? undefined,
     activeAuctionProductId: live.activeAuctionProductId ?? undefined,
     coverImage: displayableImageUrl(live.coverImage ?? live.products?.[0]?.product.imageUrl),
+    streamKey: live.streamKey ?? undefined,
+    pushUrl: live.pushUrl ?? undefined,
+    playUrl: live.playUrl ?? undefined,
+    streamMode: live.streamMode === "MOCK" ? "MOCK" : "SRS",
+    mockVideoUrl: live.mockVideoUrl ?? undefined,
     tags: live.tags,
     networkStatus: live.networkStatus === "异常" ? "异常" : live.networkStatus === "一般" ? "一般" : "良好",
     streamStatus: live.streamStatus === "异常" ? "异常" : live.streamStatus === "正常" ? "正常" : "未推流"
@@ -138,7 +148,6 @@ function toProduct(product: BackendProduct, lives: BackendLiveSession[], auction
   else if (latestAuction?.status === "ENDED" && latestAuction.order) status = "已成交";
   else if (latestAuction?.status === "ENDED") status = "流拍";
   else if (liveExplaining) status = "讲解中";
-  else if (product.status === "REVIEWING") status = "待审核";
   else if (product.status === "ARCHIVED") status = "已下架";
   else if (activeOrScheduledLive) status = activeOrScheduledLive.status === "LIVE" ? "待开拍" : "即将开拍";
   else status = "待上架";
@@ -766,6 +775,37 @@ export function useMerchantAdmin(enabled = true, currentPath = "") {
     return true;
   }
 
+  function regenerateStreamKey(liveId: string) {
+    const live = liveSessions.find((item) => item.id === liveId);
+    if (!live) return false;
+    if (live.status === "直播中" || live.status === "等待恢复") {
+      notify("直播中不能重置串流密钥，请先结束直播", "warning");
+      return false;
+    }
+
+    requestConfirm({
+      title: "重置串流密钥",
+      message: "重置后旧的 OBS 推流地址会立即失效，需要复制新的串流密钥重新配置。",
+      tone: "warning",
+      confirmText: "确认重置",
+      onConfirm: async () => {
+        const snapshot = snapshotBackendState();
+        try {
+          await runPendingAction(`regenerate-stream-key:${liveId}`, async () => {
+            const result = await regenerateLiveStreamKey(liveId);
+            mergeBackendLive(result.live);
+            await refreshDataNow();
+            notify("串流密钥已重置");
+          });
+        } catch (error) {
+          restoreBackendState(snapshot);
+          notify(error instanceof Error ? error.message : "重置串流密钥失败", "danger");
+        }
+      }
+    });
+    return true;
+  }
+
   function selectProductForLive(id: string) {
     if (!activeLive) {
       notify("请先开始直播，再选择当前讲解商品", "warning");
@@ -853,21 +893,6 @@ export function useMerchantAdmin(enabled = true, currentPath = "") {
           notify(error instanceof Error ? error.message : "删除商品失败", "danger");
         }
       }
-    });
-  }
-
-  function reviewProduct(id: string, approved: boolean) {
-    const snapshot = snapshotBackendState();
-    const product = backendProductsRef.current.find((item) => item.id === id);
-    if (product) mergeBackendProduct({ ...product, status: approved ? "DRAFT" : "ARCHIVED", updatedAt: new Date().toISOString() });
-    runPendingAction(`review-product:${id}`, async () => {
-      const result = await reviewProductById(id, approved);
-      mergeBackendProduct(result.product);
-      await refreshDataNow();
-      notify(approved ? "审核通过，商品已进入待上架状态" : "已驳回商品审核", approved ? "success" : "warning");
-    }).catch((error) => {
-      restoreBackendState(snapshot);
-      notify(error instanceof Error ? error.message : "审核商品失败", "danger");
     });
   }
 
@@ -1017,8 +1042,8 @@ export function useMerchantAdmin(enabled = true, currentPath = "") {
   function addProductToLive(productId: string, liveId?: string) {
     const live = liveSessions.find((item) => item.id === liveId) ?? currentLive;
     if (!live) return;
-    if (live.status === "已结束" || live.status === "等待恢复") {
-      notify("已结束直播不能添加拍品", "warning");
+    if (live.status === "已结束" || live.status === "已取消" || live.status === "等待恢复") {
+      notify("已结束、已取消或等待恢复的直播不能添加拍品", "warning");
       return;
     }
     const snapshot = snapshotBackendState();
@@ -1037,8 +1062,8 @@ export function useMerchantAdmin(enabled = true, currentPath = "") {
     const live = liveSessions.find((item) => item.id === liveId) ?? currentLive;
     const product = products.find((item) => item.id === productId);
     if (!live) return;
-    if (live.status === "已结束" || live.status === "等待恢复") {
-      notify("已结束直播不能移除拍品", "warning");
+    if (live.status === "已结束" || live.status === "已取消" || live.status === "等待恢复") {
+      notify("已结束、已取消或等待恢复的直播不能移除拍品", "warning");
       return;
     }
     if (live.activeAuctionProductId === productId) {
@@ -1066,6 +1091,31 @@ export function useMerchantAdmin(enabled = true, currentPath = "") {
         }
       }
     });
+  }
+
+  function reorderProductsInLive(liveId: string, productIds: string[]) {
+    const live = liveSessions.find((item) => item.id === liveId);
+    if (!live) return false;
+    if (live.status === "已结束" || live.status === "已取消") {
+      notify("已结束或已取消直播不能调整拍品顺序", "warning");
+      return false;
+    }
+    if (productIds.length !== live.productIds.length || new Set(productIds).size !== productIds.length) {
+      notify("拍品顺序无效，请刷新后重试", "warning");
+      return false;
+    }
+
+    const snapshot = snapshotBackendState();
+    runPendingAction(`reorder-live-products:${liveId}`, async () => {
+      const result = await reorderLiveProducts(liveId, productIds);
+      mergeBackendLive(result.live);
+      await refreshDataNow();
+      notify("拍品顺序已更新");
+    }).catch((error) => {
+      restoreBackendState(snapshot);
+      notify(error instanceof Error ? error.message : "调整拍品顺序失败", "danger");
+    });
+    return true;
   }
 
   function shelfProduct() {
@@ -1136,11 +1186,11 @@ export function useMerchantAdmin(enabled = true, currentPath = "") {
     deleteLive,
     startLive,
     endLive,
+    regenerateStreamKey,
     selectProductForLive,
     startAuction,
     explainProduct,
     deleteProduct,
-    reviewProduct,
     saveProduct,
     cancelAuction,
     extendAuction,
@@ -1149,6 +1199,7 @@ export function useMerchantAdmin(enabled = true, currentPath = "") {
     shipOrder,
     addProductToLive,
     removeProductFromLive,
+    reorderProductsInLive,
     unshelfProduct,
     sendComment
   };

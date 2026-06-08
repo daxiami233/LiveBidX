@@ -62,6 +62,7 @@ services:
     environment:
       LOG_DIR: /app/backend/logs
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      SUPPORT_AGENT_URL: ${SUPPORT_AGENT_URL:-http://support-agent:8001}
     volumes:
       - backend_logs:/app/backend/logs
       - backend_uploads:/app/backend/uploads
@@ -72,12 +73,50 @@ services:
         condition: service_started
       migrate:
         condition: service_completed_successfully
+      support-agent:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then((response) => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 10s
       timeout: 5s
       retries: 12
       start_period: 10s
+    networks:
+      - livebidx
+
+  support-agent:
+    build:
+      context: .
+      dockerfile: services/support-agent/Dockerfile
+    container_name: livebidx-support-agent
+    restart: unless-stopped
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - livebidx
+
+  srs:
+    image: ossrs/srs:6
+    container_name: livebidx-srs
+    restart: unless-stopped
+    env_file:
+      - .env
+    command: sh -c "sed -e 's|__STREAM_HOOK_SECRET__|'\"$${STREAM_HOOK_SECRET}\"'|g' -e 's|__STREAM_WEBRTC_CANDIDATE__|'\"$${STREAM_WEBRTC_CANDIDATE:-127.0.0.1}\"'|g' /usr/local/srs/conf/livebidx.conf.template > /tmp/livebidx.conf && ./objs/srs -c /tmp/livebidx.conf"
+    ports:
+      - "1935:1935"
+      - "8000:8000"
+      - "8000:8000/udp"
+    volumes:
+      - ./srs/livebidx.conf.template:/usr/local/srs/conf/livebidx.conf.template:ro
     networks:
       - livebidx
 
@@ -102,14 +141,19 @@ services:
         condition: service_healthy
       frontend:
         condition: service_completed_successfully
+      srs:
+        condition: service_started
     ports:
       - "80:80"
+      - "443:443"
     volumes:
       - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
       - frontend_dist:/usr/share/nginx/html:ro
       - backend_uploads:/usr/share/nginx/uploads:ro
+      - letsencrypt:/etc/letsencrypt:ro
+      - certbot_webroot:/var/www/certbot:ro
     healthcheck:
-      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/merchant/ && wget -q --spider http://127.0.0.1/mobile/ && wget -q --spider http://127.0.0.1/api/health"]
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/healthz"]
       interval: 10s
       timeout: 5s
       retries: 6
@@ -123,6 +167,8 @@ volumes:
   frontend_dist:
   backend_logs:
   backend_uploads:
+  certbot_webroot:
+  letsencrypt:
 
 networks:
   livebidx:

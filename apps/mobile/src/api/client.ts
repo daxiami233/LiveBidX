@@ -41,6 +41,10 @@ export type MobileLiveRoom = {
   heatRank: string;
   soldCount: number;
   startsAt: string;
+  playUrl?: string | null;
+  streamMode?: "SRS" | "MOCK";
+  mockVideoUrl?: string | null;
+  streamStatus?: string | null;
   currentProduct: MobileProduct | null;
   auctionId?: string | null;
   isFollowed?: boolean;
@@ -302,4 +306,59 @@ export function remindLive(liveSessionId: string, token: string) {
 
 export function unremindLive(liveSessionId: string, token: string) {
   return request<{ message: string }>(`/mobile/reminders/${liveSessionId}`, { method: "DELETE" }, token);
+}
+
+export async function streamSupportMessage(
+  message: string,
+  token: string,
+  onDelta: (text: string) => void,
+  onToolCall?: (name: string) => void,
+  signal?: AbortSignal
+) {
+  const response = await fetch(`${API_BASE_URL}/support/chat`, {
+    method: "POST",
+    signal,
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+      "x-device-id": getMobileDeviceId()
+    },
+    body: JSON.stringify({ message })
+  });
+
+  if (!response.ok || !response.body) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(typeof data.message === "string" ? data.message : "客服助手暂时不可用");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const handleEvent = (block: string) => {
+    const event = block.match(/^event:\s*(.+)$/m)?.[1]?.trim();
+    const rawData = block.match(/^data:\s*(.+)$/m)?.[1]?.trim();
+    if (event === "done") return true;
+    if (!rawData) return false;
+    const data = JSON.parse(rawData);
+    if (event === "delta") onDelta(String(data.text ?? ""));
+    if (event === "tool_call") onToolCall?.(String(data.name ?? "客服工具"));
+    return false;
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      if (buffer.trim()) handleEvent(buffer);
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const blocks = buffer.split("\n\n");
+    buffer = blocks.pop() ?? "";
+    for (const block of blocks) {
+      if (handleEvent(block)) {
+        await reader.cancel().catch(() => undefined);
+        return;
+      }
+    }
+  }
 }

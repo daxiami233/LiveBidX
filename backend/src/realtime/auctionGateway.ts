@@ -194,7 +194,6 @@ async function markHostConsoleOnline(hostId: string) {
       hostLastSeenAt: now,
       hostDisconnectedAt: null,
       pausedAt: null,
-      streamStatus: "正常",
       networkStatus: "良好"
     }
   });
@@ -513,29 +512,42 @@ function metricSampleTime(date = new Date()) {
 export async function recordLiveMetricSnapshot(liveSessionId: string, values: { onlineCount?: number; bidderCount?: number }) {
   const current = await prisma.liveSession.findUnique({
     where: { id: liveSessionId },
-    select: { onlineCount: true, auctions: { select: { id: true } } }
+    select: { status: true, onlineCount: true, auctions: { select: { id: true } } }
   });
 
   if (!current) return;
+  if (current.status !== "LIVE" && current.status !== "PAUSED") return;
 
   const bidderCount = values.bidderCount ?? (current.auctions.length
     ? await prisma.bid.groupBy({
       by: ["userId"],
       where: { auctionId: { in: current.auctions.map((auction) => auction.id) } }
     }).then((rows) => rows.length)
-    : 0);
+    : 0) ?? 0;
 
   const sampledAt = metricSampleTime();
-  await prisma.liveMetricSnapshot.upsert({
+  const onlineCount = values.onlineCount ?? current.onlineCount;
+  const existing = await prisma.liveMetricSnapshot.findUnique({
     where: { liveSessionId_sampledAt: { liveSessionId, sampledAt } },
-    create: {
+    select: { onlineCount: true, bidderCount: true }
+  }).catch(() => null);
+
+  if (existing) {
+    await prisma.liveMetricSnapshot.update({
+      where: { liveSessionId_sampledAt: { liveSessionId, sampledAt } },
+      data: {
+        onlineCount: Math.max(existing.onlineCount, onlineCount),
+        bidderCount: Math.max(existing.bidderCount, bidderCount)
+      }
+    }).catch(() => undefined);
+    return;
+  }
+
+  await prisma.liveMetricSnapshot.create({
+    data: {
       liveSessionId,
       sampledAt,
-      onlineCount: values.onlineCount ?? current.onlineCount,
-      bidderCount
-    },
-    update: {
-      onlineCount: values.onlineCount ?? current.onlineCount,
+      onlineCount,
       bidderCount
     }
   }).catch(() => undefined);
@@ -556,6 +568,7 @@ async function getAuctionBidderCount(auctionId: string) {
 
 async function broadcastLiveViewerCount(liveSessionId: string, viewerCount: number) {
   await syncLiveViewerCount(liveSessionId, viewerCount);
+  await recordLiveMetricSnapshot(liveSessionId, { onlineCount: viewerCount });
   io?.to(liveSessionRoom(liveSessionId)).emit("viewer_count_update", { liveSessionId, viewerCount });
   io?.to("lobby").emit("viewer_count_update", { liveSessionId, viewerCount });
   const hostId = await getCachedLiveHost(liveSessionId);
@@ -1011,6 +1024,9 @@ export async function initializeRealtime(server: HttpServer) {
 
         if (result.ended) {
           await emitAuctionEnded(auctionId);
+          if (result.auction?.liveSessionId) {
+            await emitLiveSessionState(result.auction.liveSessionId);
+          }
         } else {
           io?.to(roomName(auctionId)).emit("bid_update", { auction: toRealtimeAuctionDto(result.auction) });
           await emitLiveAuctionsSoon();

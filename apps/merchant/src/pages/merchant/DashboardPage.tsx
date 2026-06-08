@@ -72,8 +72,8 @@ function buildTrendPoints(lives: LiveSession[]) {
   });
   return sorted.slice(-8).map((live) => ({
     time: live.startedAt ?? live.scheduledAt,
-    onlineCount: live.onlineCount,
-    bidderCount: live.productIds.length
+    onlineCount: live.peakOnline,
+    bidderCount: live.peakBidders
   }));
 }
 
@@ -138,7 +138,7 @@ export function DashboardPage({ products, orders, liveSessions, activeLive, user
   const todayRevenue = todayOrders.reduce((sum, order) => sum + order.amount, 0);
   const activeAuctionCount = products.filter((item) => item.status === "竞拍中").length;
   const bidCount = products.reduce((sum, item) => sum + item.bidCount, 0);
-  const pendingProducts = products.filter((item) => ["待上架", "待审核"].includes(item.status));
+  const pendingProducts = products.filter((item) => item.status === "待上架");
   const abnormalLives = liveSessions.filter((item) => item.networkStatus === "异常" || item.streamStatus === "异常");
   const endedLives = liveSessions.filter((item) => item.status === "已结束");
   const hasBusinessData = products.length > 0 || orders.length > 0 || liveSessions.length > 0;
@@ -172,7 +172,7 @@ export function DashboardPage({ products, orders, liveSessions, activeLive, user
   const rangeAuctionProducts = products.filter((item) => rangeLives.some((live) => live.productIds.includes(item.id)));
   const rangeRevenue = rangeOrders.reduce((sum, order) => sum + order.amount, 0);
   const rangeBidCount = rangeAuctionProducts.reduce((sum, item) => sum + item.bidCount, 0);
-  const rangeOnlinePeak = rangeLives.reduce((max, live) => Math.max(max, live.onlineCount), 0);
+  const rangeOnlinePeak = rangeLives.reduce((max, live) => Math.max(max, live.peakOnline), 0);
   const rangeOrdersPaid = rangeOrders.filter((order) => order.paymentStatus === "已支付" || order.status === "已完成");
   const rangeBuyerCount = new Set(rangeOrders.map((order) => order.buyer || order.phone || order.id).filter(Boolean)).size;
   const rangeBidderCount = new Set(rangeAuctionProducts.map((item) => item.leader).filter(Boolean)).size;

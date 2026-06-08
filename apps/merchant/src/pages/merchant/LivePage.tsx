@@ -62,7 +62,7 @@ export function LivePage({ products, liveSessions, activeLive, startLive, delete
     return {
       revenue,
       orders: soldProducts.length,
-      peak: live.onlineCount
+      peak: live.peakOnline
     };
   }
 

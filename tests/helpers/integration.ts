@@ -12,13 +12,16 @@ export const describeDb = isTestDatabase ? describe : describe.skip;
 export const { prisma } = await import("../../backend/src/config/prisma.js");
 export const { app, server, runExpiredAuctionSweep, startExpiredAuctionScheduler, shutdown } = await import("../../backend/src/server.js");
 export const { getRealtimeServer, initializeRealtime, resetRateLimits } = await import("../../backend/src/realtime/auctionGateway.js");
+export const { clearAuthCache } = await import("../../backend/src/modules/auth/authCache.js");
 export const { resetEmailVerificationRateLimits } = await import("../../backend/src/modules/auth/emailVerification.service.js");
 export const { resetLoginRateLimits } = await import("../../backend/src/modules/auth/auth.routes.js");
+export const { closeAuction } = await import("../../backend/src/modules/auction/auction.service.js");
 
 export async function resetDb() {
   if (!isTestDatabase) return;
   resetEmailVerificationRateLimits();
   resetLoginRateLimits();
+  clearAuthCache();
   await prisma.$executeRawUnsafe(`
     TRUNCATE TABLE
       "EmailVerificationCode",
@@ -48,7 +51,7 @@ export async function createUser(role: "CUSTOMER" | "HOST", email = `${role.toLo
       role
     }
   });
-  return { user, token: createToken({ userId: user.id, role }) };
+  return { user, token: createToken({ userId: user.id, role, tokenVersion: user.tokenVersion }) };
 }
 
 export function auth(token: string) {
@@ -83,6 +86,7 @@ export async function createLive(hostId: string, productIds: string[] = [], over
       roomId: `room-${randomUUID()}`,
       scheduledAt: new Date(Date.now() + 60_000),
       status: "SCHEDULED",
+      tags: ["测试分类"],
       currentProductId: productIds[0] ?? null,
       products: {
         create: productIds.map((productId, sortOrder) => ({ productId, sortOrder }))

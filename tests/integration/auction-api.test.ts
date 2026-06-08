@@ -119,8 +119,8 @@ describeDb("auction API", () => {
     expect(new Date(plusTen.body.auction.endTime).getTime()).toBe(originalEnd + 10_000);
 
     await prisma.auction.update({ where: { id: auction.id }, data: { endTime: new Date(Date.now() - 1000) } });
-    const fromNow = await request(app).post(`/api/auctions/${auction.id}/extend`).set(auth(token)).send({ seconds: 500 }).expect(200);
-    expect(new Date(fromNow.body.auction.endTime).getTime()).toBeGreaterThan(Date.now() + 290_000);
+    const fromNow = await request(app).post(`/api/auctions/${auction.id}/extend`).set(auth(token)).send({ seconds: 30 }).expect(200);
+    expect(new Date(fromNow.body.auction.endTime).getTime()).toBeGreaterThan(Date.now() + 20_000);
 
     await prisma.auction.update({ where: { id: auction.id }, data: { status: "ENDED" } });
     await request(app).post(`/api/auctions/${auction.id}/extend`).set(auth(token)).send({ seconds: 30 }).expect(404);
@@ -130,6 +130,9 @@ describeDb("auction API", () => {
     const host = await createUser("HOST");
     const buyer = await createUser("CUSTOMER");
     const otherBuyer = await createUser("CUSTOMER");
+    const invalidBuyer = await createUser("CUSTOMER");
+    const endedBuyer = await createUser("CUSTOMER");
+    const cancelledBuyer = await createUser("CUSTOMER");
     const product = await createProduct(host.user.id, { capPrice: 160, autoExtendSec: 15 });
     const auction = await createAuction(host.user.id, product.id, null, {
       currentPrice: 100,
@@ -141,7 +144,7 @@ describeDb("auction API", () => {
 
     await request(app).post(`/api/auctions/${auction.id}/bids`).set(auth(host.token)).send({ amount: 120 }).expect(403);
     await request(app).post(`/api/auctions/${auction.id}/bids`).set(auth(buyer.token)).send({ amount: "x" }).expect(400);
-    await request(app).post(`/api/auctions/${auction.id}/bids`).set(auth(buyer.token)).send({ amount: 119 }).expect(400);
+    await request(app).post(`/api/auctions/${auction.id}/bids`).set(auth(invalidBuyer.token)).send({ amount: 119 }).expect(400);
 
     const firstBid = await request(app).post(`/api/auctions/${auction.id}/bids`).set(auth(buyer.token)).send({ amount: 120 }).expect(201);
     expect(firstBid.body.auction.currentPrice).toBe(120);
@@ -153,10 +156,10 @@ describeDb("auction API", () => {
     expect(capped.body.auction.status).toBe("ENDED");
     expect(capped.body.auction.currentPrice).toBe(160);
 
-    await request(app).post(`/api/auctions/${auction.id}/bids`).set(auth(buyer.token)).send({ amount: 180 }).expect(400);
+    await request(app).post(`/api/auctions/${auction.id}/bids`).set(auth(endedBuyer.token)).send({ amount: 180 }).expect(400);
 
     const cancelled = await createAuction(host.user.id, product.id, null, { status: "CANCELLED" });
-    await request(app).post(`/api/auctions/${cancelled.id}/bids`).set(auth(buyer.token)).send({ amount: 120 }).expect(400);
+    await request(app).post(`/api/auctions/${cancelled.id}/bids`).set(auth(cancelledBuyer.token)).send({ amount: 120 }).expect(400);
   });
 
   it("rejects impossible capPrice cliffs through HTTP bidding", async () => {

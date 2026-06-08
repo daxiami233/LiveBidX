@@ -12,6 +12,7 @@ describeDb("live lifecycle and queue API", () => {
     const created = await request(app).post("/api/lives").set(auth(token)).send({
       title: "测试直播",
       scheduledAt: new Date(Date.now() + 60_000).toISOString(),
+      tags: ["测试分类"],
       productIds: [product.id]
     }).expect(201);
 
@@ -64,6 +65,27 @@ describeDb("live lifecycle and queue API", () => {
     expect(removed.body.live.currentProductId).toBe(second.id);
   });
 
+  it("reorders live products and rejects incomplete reorder payloads", async () => {
+    const { user, token } = await createUser("HOST");
+    const first = await createProduct(user.id);
+    const second = await createProduct(user.id);
+    const third = await createProduct(user.id);
+    const live = await createLive(user.id, [first.id, second.id, third.id], { status: "LIVE", currentProductId: first.id });
+
+    const reordered = await request(app)
+      .patch(`/api/lives/${live.id}/products/reorder`)
+      .set(auth(token))
+      .send({ productIds: [third.id, first.id, second.id] })
+      .expect(200);
+
+    expect(reordered.body.live.products.map((item: { productId: string }) => item.productId)).toEqual([third.id, first.id, second.id]);
+    await request(app)
+      .patch(`/api/lives/${live.id}/products/reorder`)
+      .set(auth(token))
+      .send({ productIds: [first.id, second.id] })
+      .expect(400);
+  });
+
   it("rejects archived products, foreign products, ended live changes and active auction product deletion", async () => {
     const host = await createUser("HOST");
     const otherHost = await createUser("HOST");
@@ -79,6 +101,19 @@ describeDb("live lifecycle and queue API", () => {
 
     await prisma.liveSession.update({ where: { id: live.id }, data: { status: "ENDED", activeAuctionProductId: null } });
     await request(app).post(`/api/lives/${live.id}/products`).set(auth(host.token)).send({ productId: archived.id }).expect(409);
+  });
+
+  it("treats cancelled live sessions as terminal", async () => {
+    const { user, token } = await createUser("HOST");
+    const first = await createProduct(user.id);
+    const second = await createProduct(user.id);
+    const live = await createLive(user.id, [first.id, second.id], { status: "CANCELLED" });
+
+    await request(app).post(`/api/lives/${live.id}/start`).set(auth(token)).expect(409);
+    await request(app).patch(`/api/lives/${live.id}`).set(auth(token)).send({ title: "改名" }).expect(409);
+    await request(app).post(`/api/lives/${live.id}/products`).set(auth(token)).send({ productId: second.id }).expect(409);
+    await request(app).delete(`/api/lives/${live.id}/products/${first.id}`).set(auth(token)).expect(409);
+    await request(app).patch(`/api/lives/${live.id}/products/reorder`).set(auth(token)).send({ productIds: [second.id, first.id] }).expect(409);
   });
 
   it("switches current product while allowing cancelled products and rejecting ended products", async () => {

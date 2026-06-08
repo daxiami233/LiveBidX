@@ -1,6 +1,6 @@
 # LiveBidX
 
-LiveBidX 采用 Docker Compose 部署，包含两个 React/Vite 单页应用、Express/Socket.IO 后端、PostgreSQL、Redis，以及统一对外入口 Nginx。
+LiveBidX 采用 Docker Compose 部署，包含两个 React/Vite 单页应用、Express/Socket.IO 后端、Python 客服智能体、PostgreSQL、Redis、SRS 直播服务，以及统一对外入口 Nginx。
 
 ## 生产拓扑
 
@@ -9,9 +9,13 @@ LiveBidX 采用 Docker Compose 部署，包含两个 React/Vite 单页应用、E
                      -> /mobile/      用户端 SPA
                      -> /api/         后端 :3000
                      -> /socket.io/   后端 :3000
+                     -> /live/        SRS HLS 播放
+
+OBS -> SRS :1935  RTMP 推流
 
 后端 -> PostgreSQL 16
 后端 -> Redis 7
+后端 -> Support Agent :8001 -> PostgreSQL / LLM API
 ```
 
 Compose 中的 `frontend` 是一次性构建/复制任务：它将静态文件写入 `frontend_dist` 数据卷后正常退出，由 Nginx 提供访问。
@@ -29,6 +33,19 @@ cp .env.example .env
 `PUBLIC_API_BASE_URL` 和 `PUBLIC_REALTIME_URL` 会在前端镜像构建时写入静态资源；任一公网地址变化后，都需要重新构建前端镜像。
 
 仓库中的 Nginx 配置当前监听 HTTP `80` 端口。正式公网使用前，应在上层反向代理终止 TLS，或扩展 Nginx 配置以提供 HTTPS。
+
+直播推拉流使用 SRS。公网部署时，将 `.env` 中的 `STREAM_RTMP_BASE_URL` 和 `STREAM_HLS_BASE_URL` 改成服务器公网地址，例如：
+
+```bash
+STREAM_RTMP_BASE_URL="rtmp://ECS_IP/live"
+STREAM_HLS_BASE_URL="http://ECS_IP/live"
+```
+
+商家端创建直播后会生成 `streamKey`，OBS 推流地址为 `rtmp://ECS_IP/live/{streamKey}`，观众端播放地址为 `http://ECS_IP/live/{streamKey}.m3u8`。
+
+客服智能体通过 `SUPPORT_AGENT_URL` 接入后端，Compose 默认指向 `http://support-agent:8001`。智能体会优先使用 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL` 调用 OpenAI 兼容模型；未配置 LLM 时仍会用内置规则和数据库查询提供订单、竞拍、地址和平台政策回答。
+
+邮箱注册和重置密码依赖 SMTP。若未配置 `SMTP_*`，验证码发送会不可用；正式 Demo 建议提供已创建的体验账号，或确保 SMTP 可用。
 
 ## 部署
 
@@ -50,6 +67,7 @@ docker compose logs --tail=100 migrate backend nginx
 部署成功应满足：
 
 - `postgres`、`backend`、`nginx` 处于健康状态。
+- `support-agent` 处于健康状态。
 - `redis` 通常应处于健康状态；后端保留 Redis 故障时的业务降级能力。
 - `migrate` 以状态码 `0` 退出。
 - `frontend` 将静态资源复制完成后以状态码 `0` 退出。
@@ -60,6 +78,7 @@ docker compose logs --tail=100 migrate backend nginx
 curl http://localhost/api/health
 curl -I http://localhost/merchant/
 curl -I http://localhost/mobile/
+docker compose exec support-agent python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8001/health').read().decode())"
 ```
 
 健康检查接口会在成功响应前查询 PostgreSQL，因此后端健康不仅表示 HTTP 进程可用，也表示数据库可连接。
@@ -96,3 +115,38 @@ npm run dev:mobile
 | 后端 API | `http://localhost:3000/api` |
 | 商家端 | `http://localhost:5173/merchant/` |
 | 用户端 | `http://localhost:5174/mobile/` |
+
+## 测试
+
+后端单元和集成测试：
+
+```bash
+npm run test:backend
+```
+
+若要运行完整集成测试，需要提供独立测试数据库：
+
+```bash
+TEST_DATABASE_URL="postgresql://livebidx:livebidx_test@127.0.0.1:55432/livebidx_test?schema=public" npm run test:backend
+```
+
+当前验证结果：生产构建通过，后端 98 个测试通过；后端覆盖率约 70.24%。红队报告显示普通红队 36/36、高级权限/并发覆盖 3/3、100 用户直播间压测 10/10 通过，均无 findings。
+
+## 客服智能体
+
+移动端“我的 -> 客服 / 设置 -> 联系客服”会进入在线客服页。调用链路为：
+
+```text
+移动端 /mobile/support
+  -> POST /api/support/chat
+  -> services/support-agent FastAPI /chat
+  -> LangGraph create_agent + 工具
+  -> PostgreSQL / 平台规则 / LLM
+```
+
+已内置工具：
+
+- `get_user_orders`：查询当前用户最近订单。
+- `get_user_bids`：查询当前用户最近竞拍记录。
+- `get_user_info`：查询昵称、邮箱和收货地址。
+- `get_policy_info`：查询退款、发货、竞拍、保证金、支付规则。

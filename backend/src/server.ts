@@ -11,8 +11,10 @@ import authRoutes from "./modules/auth/auth.routes.js";
 import liveRoutes from "./modules/live/live.routes.js";
 import merchantRoutes from "./modules/merchant/merchant.routes.js";
 import mobileRoutes from "./modules/mobile/mobile.routes.js";
+import { clearMobileLiveHallCache } from "./modules/mobile/liveHallCache.js";
 import orderRoutes from "./modules/order/order.routes.js";
 import productRoutes from "./modules/product/product.routes.js";
+import supportRoutes from "./modules/support/support.routes.js";
 import uploadRoutes from "./modules/upload/upload.routes.js";
 import { closeAuction, settleExpiredAuction } from "./modules/auction/auction.service.js";
 import { emitAuctionEnded, emitLiveEnded, emitLiveSessionState, hasHostConsoleConnection, initializeRealtime } from "./realtime/auctionGateway.js";
@@ -66,6 +68,7 @@ app.use("/api/merchant", merchantRoutes);
 app.use("/api/auctions", auctionRoutes);
 app.use("/api/orders", orderRoutes);
 app.use("/api/mobile", mobileRoutes);
+app.use("/api/support", supportRoutes);
 app.use("/api/uploads", uploadRoutes);
 
 app.use((error: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
@@ -150,6 +153,7 @@ export async function runLiveStateSweep() {
             }
           });
           logger.warn("live_session_auto_cancelled", { liveSessionId: live.id, hostId: live.hostId });
+          await clearMobileLiveHallCache();
           await emitLiveSessionState(live.id);
         }
         continue;

@@ -1,6 +1,5 @@
 import { afterAll, beforeEach, expect, it } from "vitest";
-import { closeAuction } from "../../backend/src/modules/auction/auction.service.js";
-import { createAuction, createProduct, createUser, describeDb, prisma, resetDb, runExpiredAuctionSweep, startExpiredAuctionScheduler } from "../helpers/integration.js";
+import { closeAuction, createAuction, createProduct, createUser, describeDb, prisma, resetDb, runExpiredAuctionSweep, startExpiredAuctionScheduler } from "../helpers/integration.js";
 
 describeDb("concurrency safety", () => {
   beforeEach(resetDb);

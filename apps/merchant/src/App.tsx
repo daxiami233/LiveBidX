@@ -17,6 +17,8 @@ import { ProductDetailPage } from "./pages/merchant/ProductDetailPage";
 import { ProductEditorPage } from "./pages/merchant/ProductEditorPage";
 import { ProductsPage } from "./pages/merchant/ProductsPage";
 import { SettingsPage } from "./pages/merchant/SettingsPage";
+import { stopLiveMediaStream } from "./utils/liveMedia";
+import { stopLiveWebrtcPublish } from "./utils/liveWebrtcPublisher";
 
 const AUTH_TOKEN_KEY = "livebidx.auth.token";
 const AUTH_USER_KEY = "livebidx.auth.user";
@@ -36,6 +38,26 @@ export default function App() {
   });
   const [authReady, setAuthReady] = useState(false);
   const merchant = useMerchantAdmin(authReady && Boolean(authUser), location.pathname);
+
+  useEffect(() => {
+    const stopMedia = () => {
+      stopLiveWebrtcPublish();
+      stopLiveMediaStream();
+    };
+    window.addEventListener("pagehide", stopMedia);
+    window.addEventListener("beforeunload", stopMedia);
+    return () => {
+      window.removeEventListener("pagehide", stopMedia);
+      window.removeEventListener("beforeunload", stopMedia);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authReady && authUser && !merchant.activeLive) {
+      stopLiveWebrtcPublish();
+      stopLiveMediaStream();
+    }
+  }, [authReady, authUser, merchant.activeLive]);
 
   useEffect(() => {
     const token = localStorage.getItem(AUTH_TOKEN_KEY);
@@ -85,6 +107,8 @@ export default function App() {
   }
 
   function handleLogout() {
+    stopLiveWebrtcPublish();
+    stopLiveMediaStream();
     localStorage.removeItem(AUTH_TOKEN_KEY);
     localStorage.removeItem(AUTH_USER_KEY);
     window.dispatchEvent(new Event("livebidx-auth-changed"));
@@ -168,11 +192,35 @@ export default function App() {
         />
         <Route
           path="/live/new"
-          element={<LiveEditorPage products={merchant.products} liveSessions={merchant.liveSessions} saveLive={merchant.saveLive} startLive={merchant.startLive} addProductToLive={merchant.addProductToLive} removeProductFromLive={merchant.removeProductFromLive} pendingAction={merchant.pendingAction} onNotice={merchant.notify} />}
+          element={
+            <LiveEditorPage
+              products={merchant.products}
+              liveSessions={merchant.liveSessions}
+              saveLive={merchant.saveLive}
+              startLive={merchant.startLive}
+              addProductToLive={merchant.addProductToLive}
+              removeProductFromLive={merchant.removeProductFromLive}
+              reorderProductsInLive={merchant.reorderProductsInLive}
+              pendingAction={merchant.pendingAction}
+              onNotice={merchant.notify}
+            />
+          }
         />
         <Route
           path="/live/:id/edit"
-          element={<LiveEditorPage products={merchant.products} liveSessions={merchant.liveSessions} saveLive={merchant.saveLive} startLive={merchant.startLive} addProductToLive={merchant.addProductToLive} removeProductFromLive={merchant.removeProductFromLive} pendingAction={merchant.pendingAction} onNotice={merchant.notify} />}
+          element={
+            <LiveEditorPage
+              products={merchant.products}
+              liveSessions={merchant.liveSessions}
+              saveLive={merchant.saveLive}
+              startLive={merchant.startLive}
+              addProductToLive={merchant.addProductToLive}
+              removeProductFromLive={merchant.removeProductFromLive}
+              reorderProductsInLive={merchant.reorderProductsInLive}
+              pendingAction={merchant.pendingAction}
+              onNotice={merchant.notify}
+            />
+          }
         />
         <Route
           path="/live/:id/report"

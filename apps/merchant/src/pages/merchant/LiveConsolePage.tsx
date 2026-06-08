@@ -1,8 +1,10 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Clock3,
+  Mic,
+  MicOff,
   MessageCircle,
   MonitorPlay,
   PackageOpen,
@@ -12,6 +14,8 @@ import {
   Smile,
   Trash2,
   Trophy,
+  Video,
+  VideoOff,
   UsersRound,
   Wifi
 } from "lucide-react";
@@ -19,6 +23,14 @@ import { Button } from "../../components/ui/Button";
 import { Pagination } from "../../components/ui/Pagination";
 import { Tag } from "../../components/ui/Tag";
 import type { BidRecord, CommentRecord, LiveSession, ModalName, Notice, Product } from "../../types/merchant";
+import { getLiveMediaStream, setLiveAudioEnabled, setLiveCameraEnabled, stopLiveMediaStream } from "../../utils/liveMedia";
+import {
+  ensureLiveWebrtcPublish,
+  getLiveWebrtcPublishSnapshot,
+  subscribeLiveWebrtcPublish,
+  stopLiveWebrtcPublish,
+  type LiveWebrtcPublishSnapshot
+} from "../../utils/liveWebrtcPublisher";
 import { money } from "../../utils/money";
 
 const consoleQueuePageSize = 5;
@@ -72,6 +84,13 @@ export function LiveConsolePage({
   const [extendValue, setExtendValue] = useState("30");
   const [commentText, setCommentText] = useState("");
   const [queuePage, setQueuePage] = useState(1);
+  const [cameraEnabled, setCameraEnabled] = useState(true);
+  const [audioEnabled, setAudioEnabled] = useState(true);
+  const [mediaReady, setMediaReady] = useState(false);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const [publishSnapshot, setPublishSnapshot] = useState<LiveWebrtcPublishSnapshot>(() => getLiveWebrtcPublishSnapshot());
+  const [publishError, setPublishError] = useState<string | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const live = activeLive ?? currentLive;
   const scheduledLives = useMemo(() => {
     return liveSessions.filter((item) => item.status === "待开播");
@@ -107,6 +126,102 @@ export function LiveConsolePage({
   const leaders = [...bids].sort((a, b) => b.amount - a.amount).slice(0, 3);
   const visibleComments = isRunning ? comments.slice(-5).reverse() : [];
   const pending = Boolean(pendingAction);
+  const publishStatusText = !isRunning
+    ? "未开播"
+    : publishSnapshot.state === "connected"
+      ? "已推流"
+      : publishSnapshot.state === "connecting"
+        ? "推流连接中"
+        : publishSnapshot.state === "failed"
+          ? "推流失败"
+          : "等待推流";
+
+  useEffect(() => {
+    if (activeLive?.id) {
+      setCameraEnabled(true);
+      setAudioEnabled(true);
+    }
+  }, [activeLive?.id]);
+
+  useEffect(() => {
+    return subscribeLiveWebrtcPublish((snapshot) => {
+      setPublishSnapshot(snapshot);
+      if (snapshot.state === "connected" || snapshot.state === "idle") {
+        setPublishError(null);
+      }
+      if (snapshot.state === "failed") {
+        setPublishError(snapshot.message ?? "WebRTC 推流失败");
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let retryTimer: number | undefined;
+
+    if (!isRunning) {
+      stopLiveWebrtcPublish();
+      stopLiveMediaStream();
+      setMediaReady(false);
+      setPublishError(null);
+      return;
+    }
+
+    getLiveMediaStream()
+      .then((stream) => {
+        if (cancelled) return;
+        setLiveCameraEnabled(cameraEnabled);
+        setLiveAudioEnabled(audioEnabled);
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+        }
+        setMediaReady(true);
+        setMediaError(null);
+        if (!activeLive?.streamKey) {
+          setPublishError("直播流信息未生成，请刷新后重试");
+          return;
+        }
+
+        const publish = () => {
+          ensureLiveWebrtcPublish(stream, activeLive.streamKey!)
+            .catch((error) => {
+              if (!cancelled) {
+                setPublishError(error instanceof Error ? error.message : "WebRTC 推流失败");
+              }
+            });
+        };
+
+        publish();
+        retryTimer = window.setInterval(() => {
+          const snapshot = getLiveWebrtcPublishSnapshot();
+          if (snapshot.streamKey === activeLive.streamKey && snapshot.state === "failed") {
+            publish();
+          }
+        }, 35000);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setMediaReady(false);
+          setMediaError("无法访问摄像头或麦克风，请检查浏览器权限");
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (retryTimer) window.clearInterval(retryTimer);
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+    };
+  }, [activeLive?.id, activeLive?.streamKey, isRunning]);
+
+  useEffect(() => {
+    setLiveCameraEnabled(cameraEnabled);
+  }, [cameraEnabled, mediaReady]);
+
+  useEffect(() => {
+    setLiveAudioEnabled(audioEnabled);
+  }, [audioEnabled, mediaReady]);
 
   if (!isRunning) {
     if (scheduledLives.length) {
@@ -212,11 +327,34 @@ export function LiveConsolePage({
           <div className="console-live-meta" aria-label="直播画面状态">
             <span><Wifi size={14} /> 网络状态：<b>{isRunning ? activeLive?.networkStatus : "空闲"}</b></span>
             <span><UsersRound size={14} /> 在线人数：<b>{isRunning ? activeLive?.onlineCount.toLocaleString() : "0"}</b></span>
+            <span><MonitorPlay size={14} /> 推流状态：<b>{publishStatusText}</b></span>
           </div>
           <div className={isRunning ? "console-phone live" : "console-phone"}>
-            {isRunning && current ? (
+            {isRunning ? (
               <>
-                <img src={current.image} alt={current.title} />
+                <video ref={videoRef} className="console-camera-preview" autoPlay muted playsInline />
+                {(!mediaReady || mediaError) && (
+                  <div className="phone-empty camera-preview-empty">
+                    <MonitorPlay size={42} />
+                    <strong>{mediaError ? "摄像头未连接" : "正在打开摄像头"}</strong>
+                    <p>{mediaError ?? "请在浏览器权限提示中允许摄像头和麦克风"}</p>
+                  </div>
+                )}
+                {!cameraEnabled && (
+                  <div className="camera-disabled-overlay">
+                    <VideoOff size={44} />
+                    <strong>摄像头已关闭</strong>
+                  </div>
+                )}
+                <div className="device-control-row">
+                  <button className={cameraEnabled ? "" : "off"} type="button" aria-label={cameraEnabled ? "关闭摄像头" : "打开摄像头"} onClick={() => setCameraEnabled((value) => !value)}>
+                    {cameraEnabled ? <Video size={22} /> : <VideoOff size={22} />}
+                  </button>
+                  <button className={audioEnabled ? "" : "off"} type="button" aria-label={audioEnabled ? "关闭麦克风" : "打开麦克风"} onClick={() => setAudioEnabled((value) => !value)}>
+                    {audioEnabled ? <Mic size={22} /> : <MicOff size={22} />}
+                  </button>
+                </div>
+                {publishError && <div className="camera-publish-error">{publishError}</div>}
               </>
             ) : (
               <div className="phone-empty">

@@ -5,7 +5,7 @@ import { requireRole } from "../../middleware/role.js";
 import { asyncHandler, isNonNegativeDbInt, isPositiveDbInt, toDate, toInt } from "../../utils/http.js";
 
 const router = Router();
-const pendingStatuses = ["DRAFT", "REVIEWING", "ARCHIVED"] as const;
+const pendingStatuses = ["DRAFT", "ARCHIVED"] as const;
 const allowedImagePrefixes = ["/uploads/", "http://", "https://", "data:image/svg+xml"];
 const MAX_TITLE_LENGTH = 80;
 const MAX_DESCRIPTION_LENGTH = 1000;
@@ -98,7 +98,6 @@ router.post(
     const autoExtendSec = toInt(req.body.autoExtendSec ?? req.body.autoExtend, 15);
     const shippingFee = req.body.shipping === "包邮" ? 0 : toInt(req.body.shippingFee, 0);
     const plannedAt = toDate(req.body.plannedAt ?? req.body.plannedTime);
-    const mode = String(req.body.mode ?? "draft");
 
     if (!String(title ?? "").trim() || !String(category ?? "").trim() || !String(imageUrl ?? "").trim()) {
       res.status(400).json({ message: "请填写商品名称、分类和图片地址" });
@@ -158,7 +157,7 @@ router.post(
         autoExtendSec,
         shippingFee,
         plannedAt,
-        status: mode === "submit" ? "REVIEWING" : "DRAFT"
+        status: "DRAFT"
       }
     });
 
@@ -256,37 +255,12 @@ router.patch(
         autoExtendSec: req.body.autoExtendSec === undefined && req.body.autoExtend === undefined ? undefined : nextAutoExtendSec,
         shippingFee: req.body.shipping === undefined && req.body.shippingFee === undefined ? undefined : nextShippingFee,
         plannedAt: req.body.plannedAt === undefined && req.body.plannedTime === undefined ? undefined : toDate(req.body.plannedAt ?? req.body.plannedTime),
-        status: req.body.mode === "submit" ? "REVIEWING" : undefined
+        status: undefined
       },
       include: productInclude
     });
 
     res.json({ product: updated });
-  })
-);
-
-router.post(
-  "/:id/review",
-  requireAuth,
-  requireRole("HOST"),
-  asyncHandler(async (req, res) => {
-    const approved = Boolean(req.body.approved);
-    const product = await prisma.product.findFirst({
-      where: { id: req.params.id, hostId: res.locals.user.id, status: "REVIEWING" }
-    });
-
-    if (!product) {
-      res.status(404).json({ message: "待审核商品不存在或无权限" });
-      return;
-    }
-
-    const updated = await prisma.product.update({
-      where: { id: product.id },
-      data: { status: approved ? "DRAFT" : "ARCHIVED" },
-      include: productInclude
-    });
-
-    res.json({ product: updated, message: approved ? "审核通过，商品进入待上架" : "商品已驳回" });
   })
 );
 

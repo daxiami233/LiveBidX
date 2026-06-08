@@ -1,6 +1,6 @@
 import { FormEvent, useMemo, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
-import { CalendarDays, PackagePlus, Play, Radio, Save } from "lucide-react";
+import { ArrowDown, ArrowUp, CalendarDays, PackagePlus, Play, Radio, Save } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { Pagination } from "../../components/ui/Pagination";
 import { PageTitle } from "../../components/ui/PageTitle";
@@ -40,11 +40,12 @@ type LiveEditorPageProps = {
   startLive: (liveId?: string, onStarted?: () => void) => boolean;
   addProductToLive: (productId: string, liveId?: string) => void;
   removeProductFromLive: (productId: string, liveId?: string) => void;
+  reorderProductsInLive: (liveId: string, productIds: string[]) => boolean;
   pendingAction?: string | null;
   onNotice: (text: string, tone?: Notice["tone"]) => void;
 };
 
-export function LiveEditorPage({ products, liveSessions, saveLive, startLive, addProductToLive, removeProductFromLive, pendingAction, onNotice }: LiveEditorPageProps) {
+export function LiveEditorPage({ products, liveSessions, saveLive, startLive, addProductToLive, removeProductFromLive, reorderProductsInLive, pendingAction, onNotice }: LiveEditorPageProps) {
   const navigate = useNavigate();
   const location = useLocation();
   const { id } = useParams();
@@ -67,7 +68,7 @@ export function LiveEditorPage({ products, liveSessions, saveLive, startLive, ad
     () => new Set(liveSessions.filter((item) => item.status === "直播中").flatMap((item) => item.productIds)),
     [liveSessions]
   );
-  const canManageProducts = id ? Boolean(live && live.status !== "已结束") : true;
+  const canManageProducts = id ? Boolean(live && live.status !== "已结束" && live.status !== "已取消") : true;
   const categoryOptions = useMemo(() => ["全部分类", ...Array.from(new Set(products.map((item) => item.category).filter(Boolean)))], [products]);
   const addableProducts = useMemo(
     () =>
@@ -101,14 +102,34 @@ export function LiveEditorPage({ products, liveSessions, saveLive, startLive, ad
     update("tags", nextTags.join("，"));
   }
 
+  function moveProduct(productId: string, direction: -1 | 1) {
+    if (!canManageProducts) {
+      onNotice("已结束或已取消直播不能调整拍品顺序", "warning");
+      return;
+    }
+
+    const currentIds = [...selectedProductIds];
+    const index = currentIds.indexOf(productId);
+    const nextIndex = index + direction;
+    if (index < 0 || nextIndex < 0 || nextIndex >= currentIds.length) return;
+
+    [currentIds[index], currentIds[nextIndex]] = [currentIds[nextIndex], currentIds[index]];
+    if (id) {
+      reorderProductsInLive(id, currentIds);
+      return;
+    }
+
+    setDraftProductIds(currentIds);
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!form.tags.split(/[，,]/).some((item) => item.trim())) {
       onNotice("请至少选择一个直播标签", "warning");
       return;
     }
-    if (live?.status === "直播中") {
-      onNotice("直播中场次不能编辑基础信息，请先结束直播", "warning");
+    if (live && live.status !== "待开播") {
+      onNotice("只有待开播直播可以编辑基础信息", "warning");
       return;
     }
     if (await saveLive(id, form, id ? undefined : draftProductIds)) navigate(backPath, { replace: true });
@@ -121,6 +142,10 @@ export function LiveEditorPage({ products, liveSessions, saveLive, startLive, ad
     }
     if (live?.status === "直播中") {
       navigate("/live/console");
+      return;
+    }
+    if (live && live.status !== "待开播") {
+      onNotice("只有待开播直播可以保存并开始", "warning");
       return;
     }
     const savedLiveId = await saveLive(id, form, id ? undefined : draftProductIds);
@@ -206,7 +231,7 @@ export function LiveEditorPage({ products, liveSessions, saveLive, startLive, ad
             </span>
             <div>
               <h2>拍品队列</h2>
-              <p>{canManageProducts ? "待开播和直播中都可调整拍品队列；正在拍卖的商品不可移除。" : "已结束直播仅保留历史拍品记录。"}</p>
+	              <p>{canManageProducts ? "待开播和直播中都可调整拍品队列；正在拍卖的商品不可移除。" : "已结束或已取消直播仅保留历史拍品记录。"}</p>
             </div>
           </div>
           <div className="editor-queue-summary">
@@ -215,37 +240,57 @@ export function LiveEditorPage({ products, liveSessions, saveLive, startLive, ad
           </div>
           <div className="editor-queue-list">
             {liveProducts.length ? (
-              pagedLiveProducts.map((item) => (
-                <article key={item.id}>
-                  <img src={item.image} alt={item.title} />
-                  <div>
-                    <strong>{item.title}</strong>
-                    <span>{money(item.currentPrice)}</span>
-                  </div>
-                  <div className="queue-item-actions">
-                    <Tag>{item.status}</Tag>
-                    <button
-                      type="button"
-                      disabled={Boolean(pendingAction) || !canManageProducts || live?.activeAuctionProductId === item.id}
-                      title={live?.activeAuctionProductId === item.id ? "正在拍卖的商品不能移除" : "从队列移除"}
-                      onClick={() => {
-                        if (!canManageProducts) {
-                          onNotice("已结束直播不能移除拍品", "warning");
-                          return;
-                        }
-                        if (live?.activeAuctionProductId === item.id) {
-                          onNotice("正在拍卖的商品不能移除", "warning");
-                          return;
-                        }
-                        if (id) removeProductFromLive(item.id, id);
-                        else setDraftProductIds((current) => current.filter((productId) => productId !== item.id));
-                      }}
-                    >
-                      {pendingAction === `remove-live-product:${id}:${item.id}` ? "移除中..." : "移除"}
-                    </button>
-                  </div>
-                </article>
-              ))
+	              pagedLiveProducts.map((item) => {
+	                const queueIndex = selectedProductIds.indexOf(item.id);
+	                const isReordering = pendingAction === `reorder-live-products:${id}`;
+	                return (
+	                  <article key={item.id}>
+	                    <img src={item.image} alt={item.title} />
+	                    <div>
+	                      <strong>{item.title}</strong>
+	                      <span>{money(item.currentPrice)}</span>
+	                    </div>
+	                    <div className="queue-item-actions">
+	                      <Tag>{item.status}</Tag>
+	                      <button
+	                        type="button"
+	                        disabled={Boolean(pendingAction) || !canManageProducts || queueIndex <= 0}
+	                        title="上移"
+	                        onClick={() => moveProduct(item.id, -1)}
+	                      >
+	                        <ArrowUp size={14} />
+	                      </button>
+	                      <button
+	                        type="button"
+	                        disabled={Boolean(pendingAction) || !canManageProducts || queueIndex < 0 || queueIndex >= selectedProductIds.length - 1}
+	                        title="下移"
+	                        onClick={() => moveProduct(item.id, 1)}
+	                      >
+	                        <ArrowDown size={14} />
+	                      </button>
+	                      <button
+	                        type="button"
+	                        disabled={Boolean(pendingAction) || !canManageProducts || live?.activeAuctionProductId === item.id}
+	                        title={live?.activeAuctionProductId === item.id ? "正在拍卖的商品不能移除" : "从队列移除"}
+	                        onClick={() => {
+	                          if (!canManageProducts) {
+	                          onNotice("已结束或已取消直播不能移除拍品", "warning");
+	                            return;
+	                          }
+	                          if (live?.activeAuctionProductId === item.id) {
+	                            onNotice("正在拍卖的商品不能移除", "warning");
+	                            return;
+	                          }
+	                          if (id) removeProductFromLive(item.id, id);
+	                          else setDraftProductIds((current) => current.filter((productId) => productId !== item.id));
+	                        }}
+	                      >
+	                        {pendingAction === `remove-live-product:${id}:${item.id}` ? "移除中..." : isReordering ? "排序中..." : "移除"}
+	                      </button>
+	                    </div>
+	                  </article>
+	                );
+	              })
             ) : (
               <div className="editor-empty-queue">暂无拍品，可从下方商品加入队列。</div>
             )}
@@ -274,7 +319,7 @@ export function LiveEditorPage({ products, liveSessions, saveLive, startLive, ad
                   disabled={Boolean(pendingAction) || !canManageProducts}
                   onClick={() => {
                     if (!canManageProducts) {
-                      onNotice("已结束直播不能添加拍品", "warning");
+	                      onNotice("已结束或已取消直播不能添加拍品", "warning");
                       return;
                     }
                     if (id) addProductToLive(item.id, id);
