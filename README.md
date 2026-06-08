@@ -20,6 +20,35 @@ OBS -> SRS :1935  RTMP 推流
 
 Compose 中的 `frontend` 是一次性构建/复制任务：它将静态文件写入 `frontend_dist` 数据卷后正常退出，由 Nginx 提供访问。
 
+## 目录结构
+
+```text
+apps/merchant/          商家端 React/Vite 应用
+apps/mobile/            用户端 React/Vite 应用
+backend/                Express、Socket.IO、Prisma 后端
+backend/prisma/         数据模型与数据库迁移
+services/support-agent/ Python FastAPI 客服智能体
+nginx/                  统一入口和静态资源代理配置
+srs/                    SRS 直播服务配置模板
+tests/                  后端单元测试和集成测试
+red_test/               红队和压测脚本
+```
+
+## 依赖环境
+
+生产或演示部署推荐使用 Docker 环境：
+
+- Docker Engine 与 Docker Compose。
+- 可访问的 80、443、1935、8000 端口；其中 1935 用于 RTMP 推流，8000 用于 SRS HTTP/WebRTC 服务。
+- 可选的 SMTP 服务，用于邮箱验证码和密码重置。
+- 可选的 OpenAI 兼容 LLM API，用于增强客服智能体回答。
+
+本地开发环境：
+
+- Node.js 22 与 npm。
+- PostgreSQL 16、Redis 7；也可以直接使用 Compose 启动依赖服务。
+- Python 3.12；仅在本地单独运行 `services/support-agent` 时需要。
+
 ## 配置
 
 从仓库中的模板创建运行环境配置：
@@ -47,7 +76,7 @@ STREAM_HLS_BASE_URL="http://ECS_IP/live"
 
 邮箱注册和重置密码依赖 SMTP。若未配置 `SMTP_*`，验证码发送会不可用；正式 Demo 建议提供已创建的体验账号，或确保 SMTP 可用。
 
-## 部署
+## 启动步骤
 
 部署流程包含独立的 `migrate` 任务。它会等待 PostgreSQL 健康后执行 `prisma migrate deploy`；只有迁移成功完成，后端服务才会启动。
 
